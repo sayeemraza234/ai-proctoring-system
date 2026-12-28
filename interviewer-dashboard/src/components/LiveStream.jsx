@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { io } from 'socket.io-client';
 import {
   Camera, CameraOff, Maximize2, Minimize2, Mic, MicOff,
-  SwitchCamera, Radio, Volume2, User
+  SwitchCamera, Radio, User
 } from 'lucide-react';
 
 const BACKEND = import.meta.env.VITE_BACKEND_URL
@@ -22,11 +22,34 @@ const rtcConfig = {
   ]
 };
 
+const getAuthToken = () => {
+  try {
+    return window.localStorage.getItem('proctorai_token')
+      || window.sessionStorage.getItem('proctorai_token')
+      || null;
+  } catch {
+    return null;
+  }
+};
+
+const closePeerSafely = (pc) => {
+  if (!pc) return;
+  try {
+    pc.ontrack = null;
+    pc.onicecandidate = null;
+    pc.onconnectionstatechange = null;
+    pc.close();
+  } catch {
+    // Peer may already be closed
+  }
+};
+
 const LiveStream = ({
   roomId,
   candidateName,
   interviewerName = 'Interviewer',
   compact = false,
+  remoteMuted = false,
   onStartCall = null
 }) => {
   const videoRef = useRef(null);
@@ -34,43 +57,98 @@ const LiveStream = ({
   const localVideoRef = useRef(null);
   const relayCanvasRef = useRef(null);
   const peerRef = useRef(null);
+  const peerGenRef = useRef(0);
+  const pendingIceCandidatesRef = useRef([]);
   const socketRef = useRef(null);
+  const localStreamRef = useRef(null);
+  const hasRelayFrameRef = useRef(false);
 
   const [streamActive, setStreamActive] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [streamDuration, setStreamDuration] = useState(0);
   const [connectionQuality, setConnectionQuality] = useState('waiting');
   const [localStream, setLocalStream] = useState(null);
+  const [hasAudioTrack, setHasAudioTrack] = useState(false);
+  const [hasVideoTrack, setHasVideoTrack] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [isVideoOff, setIsVideoOff] = useState(false);
   const [hasRelayFrame, setHasRelayFrame] = useState(false);
   const [isSwapped, setIsSwapped] = useState(false);
   const [interviewerStarted, setInterviewerStarted] = useState(false);
 
-  // Capture local interviewer webcam for 2-way interview
+  // Sync remote mute control
   useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.muted = Boolean(remoteMuted);
+    }
+  }, [remoteMuted]);
+
+  // Keep fullscreen state in sync when exited via Escape
+  useEffect(() => {
+    const handleFsChange = () => {
+      setIsFullscreen(document.fullscreenElement === containerRef.current);
+    };
+    document.addEventListener('fullscreenchange', handleFsChange);
+    return () => document.removeEventListener('fullscreenchange', handleFsChange);
+  }, []);
+
+  // Capture local interviewer webcam for 2-way interview (with unmount cancellation)
+  useEffect(() => {
+    let cancelled = false;
     let activeLocalStream = null;
+
+    const applyStream = (stream) => {
+      if (cancelled) {
+        stream.getTracks().forEach(track => track.stop());
+        return;
+      }
+      activeLocalStream = stream;
+      localStreamRef.current = stream;
+      setHasAudioTrack(stream.getAudioTracks().length > 0);
+      setHasVideoTrack(stream.getVideoTracks().length > 0);
+      setLocalStream(stream);
+      if (localVideoRef.current) {
+        localVideoRef.current.srcObject = stream;
+      }
+
+      // If a peer already exists without local senders, attach tracks safely
+      const pc = peerRef.current;
+      if (pc && pc.connectionState !== 'closed' && pc.connectionState !== 'failed') {
+        const existingTrackIds = new Set(
+          pc.getSenders().map(s => s.track?.id).filter(Boolean)
+        );
+        stream.getTracks().forEach(track => {
+          if (!existingTrackIds.has(track.id)) {
+            try {
+              pc.addTrack(track, stream);
+            } catch {
+              // Ignore if peer transitioned mid-add
+            }
+          }
+        });
+      }
+    };
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      return undefined;
+    }
+
     navigator.mediaDevices.getUserMedia({ video: true, audio: true })
-      .then(stream => {
-        setLocalStream(stream);
-        activeLocalStream = stream;
-        if (localVideoRef.current) {
-          localVideoRef.current.srcObject = stream;
-        }
-      })
-      .catch(err => {
-        console.warn('Interviewer camera/audio access fallback:', err);
+      .then(applyStream)
+      .catch(() => {
+        if (cancelled) return;
         navigator.mediaDevices.getUserMedia({ video: true, audio: false })
-          .then(vStream => {
-            setLocalStream(vStream);
-            activeLocalStream = vStream;
-            if (localVideoRef.current) localVideoRef.current.srcObject = vStream;
-          }).catch(() => {});
+          .then(applyStream)
+          .catch(() => {});
       });
 
     return () => {
+      cancelled = true;
       if (activeLocalStream) {
         activeLocalStream.getTracks().forEach(track => track.stop());
+      }
+      if (localStreamRef.current === activeLocalStream) {
+        localStreamRef.current = null;
       }
     };
   }, []);
@@ -85,34 +163,35 @@ const LiveStream = ({
   useEffect(() => {
     let timer;
     if (streamActive) {
-      setConnectionQuality('good');
       timer = setInterval(() => setStreamDuration(t => t + 1), 1000);
     } else {
       setStreamDuration(0);
     }
-    return () => clearInterval(timer);
+    return () => {
+      if (timer) clearInterval(timer);
+    };
   }, [streamActive]);
 
   // Toggle Mute Audio
   const toggleMute = () => {
-    if (localStream) {
-      const audioTrack = localStream.getAudioTracks()[0];
-      if (audioTrack) {
-        audioTrack.enabled = !audioTrack.enabled;
-        setIsMuted(!audioTrack.enabled);
-      }
-    }
+    const stream = localStreamRef.current || localStream;
+    if (!stream) return;
+    const audioTracks = stream.getAudioTracks();
+    if (audioTracks.length === 0) return;
+    const nextEnabled = !audioTracks[0].enabled;
+    audioTracks.forEach(track => { track.enabled = nextEnabled; });
+    setIsMuted(!nextEnabled);
   };
 
   // Toggle Video Off
   const toggleVideo = () => {
-    if (localStream) {
-      const videoTrack = localStream.getVideoTracks()[0];
-      if (videoTrack) {
-        videoTrack.enabled = !videoTrack.enabled;
-        setIsVideoOff(!videoTrack.enabled);
-      }
-    }
+    const stream = localStreamRef.current || localStream;
+    if (!stream) return;
+    const videoTracks = stream.getVideoTracks();
+    if (videoTracks.length === 0) return;
+    const nextEnabled = !videoTracks[0].enabled;
+    videoTracks.forEach(track => { track.enabled = nextEnabled; });
+    setIsVideoOff(!nextEnabled);
   };
 
   const startInterview = () => {
@@ -122,168 +201,270 @@ const LiveStream = ({
     if (onStartCall) onStartCall();
   };
 
-  // WebRTC & Fail-safe Relay Connection
   useEffect(() => {
-    if (!roomId) return;
+    hasRelayFrameRef.current = hasRelayFrame;
+  }, [hasRelayFrame]);
+
+  // WebRTC & Fail-safe Relay Connection (keyed on roomId only so localStream never tears down active call)
+  useEffect(() => {
+    if (!roomId) return undefined;
+    let disposed = false;
+    const normalizedRoomId = String(roomId);
+    const remoteVideoEl = videoRef.current;
+
     setStreamActive(false);
     setHasRelayFrame(false);
+    hasRelayFrameRef.current = false;
     setConnectionQuality('waiting');
+    setInterviewerStarted(false);
+    setStreamDuration(0);
+    pendingIceCandidatesRef.current = [];
 
-    const socket = io(`${BACKEND}/signaling`);
+    if (remoteVideoEl) {
+      remoteVideoEl.srcObject = null;
+    }
+
+    const socketToken = getAuthToken();
+    const socket = io(`${BACKEND}/signaling`, socketToken ? { auth: { token: socketToken } } : undefined);
     socketRef.current = socket;
 
-    socket.on('connect', () => {
-      console.log('[INTERVIEWER-SIGNAL] Connected, room:', roomId);
-      socket.emit('join_room', String(roomId));
-    });
+    const flushPendingIce = async (pc, gen) => {
+      if (!pc || !pc.remoteDescription || gen !== peerGenRef.current) return;
+      const queued = pendingIceCandidatesRef.current.splice(0);
+      for (const candidate of queued) {
+        if (disposed || gen !== peerGenRef.current || pc !== peerRef.current) break;
+        try {
+          await pc.addIceCandidate(new RTCIceCandidate(candidate));
+        } catch {
+          // Ignore stale/duplicate ICE candidates
+        }
+      }
+    };
 
     const createPeer = async (isInitiator) => {
-      if (peerRef.current) {
-        try { peerRef.current.close(); } catch {}
+      if (disposed) return null;
+      const gen = ++peerGenRef.current;
+      // Preserve ICE candidates queued before an incoming offer arrives
+      if (isInitiator) {
+        pendingIceCandidatesRef.current = [];
       }
 
+      closePeerSafely(peerRef.current);
       const pc = new RTCPeerConnection(rtcConfig);
       peerRef.current = pc;
 
-      if (localStream) {
-        localStream.getTracks().forEach(track => {
-          pc.addTrack(track, localStream);
+      const stream = localStreamRef.current;
+      if (stream) {
+        stream.getTracks().forEach(track => {
+          pc.addTrack(track, stream);
         });
       }
 
       pc.ontrack = (event) => {
+        if (disposed || gen !== peerGenRef.current) return;
         const remoteStream = event.streams[0] || new MediaStream([event.track]);
         if (videoRef.current) {
           videoRef.current.srcObject = remoteStream;
-          videoRef.current.play().catch(e => console.warn('Autoplay prevented:', e));
+          videoRef.current.play().catch(() => {});
           setStreamActive(true);
           setConnectionQuality('good');
         }
       };
 
       pc.onicecandidate = (event) => {
-        if (event.candidate) {
+        if (disposed || gen !== peerGenRef.current) return;
+        if (event.candidate && socket.connected) {
           socket.emit('ice_candidate', {
-            roomId: String(roomId),
+            roomId: normalizedRoomId,
             candidate: event.candidate
           });
         }
       };
 
       pc.onconnectionstatechange = () => {
+        if (disposed || gen !== peerGenRef.current) return;
         if (pc.connectionState === 'connected') {
           setStreamActive(true);
           setConnectionQuality('good');
         } else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
-          setConnectionQuality(hasRelayFrame ? 'good' : 'disconnected');
+          setConnectionQuality(hasRelayFrameRef.current ? 'good' : 'disconnected');
         }
       };
 
       if (isInitiator) {
         try {
           const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
+          if (disposed || gen !== peerGenRef.current || pc !== peerRef.current) return null;
           await pc.setLocalDescription(offer);
-          socket.emit('offer', { roomId: String(roomId), signal: offer });
+          if (disposed || gen !== peerGenRef.current || !socket.connected) return null;
+          socket.emit('offer', { roomId: normalizedRoomId, signal: offer });
         } catch (err) {
-          console.error('[INTERVIEWER-RTC] Offer error:', err);
+          if (import.meta.env.DEV) console.error('[video-offer]', err);
         }
+      }
+      return { pc, gen };
+    };
+
+    const maybeCreateInitiatorPeer = () => {
+      if (disposed) return;
+      const existing = peerRef.current;
+      if (
+        existing &&
+        !['closed', 'failed', 'disconnected'].includes(existing.connectionState) &&
+        existing.signalingState !== 'closed'
+      ) {
+        return;
+      }
+      createPeer(true);
+    };
+
+    const handleConnect = () => {
+      if (disposed) return;
+      socket.emit('join_room', normalizedRoomId);
+    };
+
+    const handleOffer = async (data) => {
+      if (disposed || !data) return;
+      const sdp = data.signal || data;
+      if (!sdp || !sdp.type || !sdp.sdp) return;
+
+      const created = await createPeer(false);
+      if (!created || disposed) return;
+      const { pc, gen } = created;
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+        if (disposed || gen !== peerGenRef.current || pc !== peerRef.current) return;
+        await flushPendingIce(pc, gen);
+        const answer = await pc.createAnswer();
+        if (disposed || gen !== peerGenRef.current || pc !== peerRef.current) return;
+        await pc.setLocalDescription(answer);
+        if (disposed || gen !== peerGenRef.current || !socket.connected) return;
+        socket.emit('answer', { roomId: normalizedRoomId, signal: answer });
+      } catch (err) {
+        if (import.meta.env.DEV) console.error('[video-answer]', err);
       }
     };
 
-    socket.on('peer_present', () => createPeer(true));
-    socket.on('user_joined', () => createPeer(true));
-
-    socket.on('offer', async (data) => {
-      await createPeer(false);
+    const handleAnswer = async (data) => {
+      if (disposed || !data) return;
       const pc = peerRef.current;
-      if (pc) {
-        try {
-          const sdp = data.signal || data;
-          await pc.setRemoteDescription(new RTCSessionDescription(sdp));
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-          socket.emit('answer', { roomId: String(roomId), signal: answer });
-        } catch (err) {
-          console.error('[INTERVIEWER-RTC] Answer error:', err);
-        }
+      const gen = peerGenRef.current;
+      if (!pc || pc.signalingState !== 'have-local-offer') return;
+      const sdp = data.signal || data;
+      if (!sdp || !sdp.type || !sdp.sdp) return;
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+        await flushPendingIce(pc, gen);
+      } catch (err) {
+        if (import.meta.env.DEV) console.error('[video-remote-desc]', err);
       }
-    });
+    };
 
-    socket.on('answer', async (data) => {
+    const handleIceCandidate = async (data) => {
+      if (disposed || !data?.candidate) return;
       const pc = peerRef.current;
-      if (pc) {
-        try {
-          const sdp = data.signal || data;
-          await pc.setRemoteDescription(new RTCSessionDescription(sdp));
-        } catch(err) {
-          console.error('[INTERVIEWER-RTC] Set remote desc error:', err);
-        }
+      if (!pc || !pc.remoteDescription) {
+        pendingIceCandidatesRef.current.push(data.candidate);
+        return;
       }
-    });
-
-    socket.on('ice_candidate', async (data) => {
-      const pc = peerRef.current;
-      if (pc && data.candidate) {
-        try {
-          await pc.addIceCandidate(new RTCIceCandidate(data.candidate));
-        } catch {}
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(data.candidate));
+      } catch {
+        // Ignore stale ICE candidate errors
       }
-    });
+    };
 
-    // Fallback socket frame relay
-    socket.on('remote_frame', (data) => {
-      if (data && data.image) {
-        setHasRelayFrame(true);
-        setStreamActive(true);
-        setConnectionQuality('good');
-        const img = new Image();
-        img.onload = () => {
-          if (relayCanvasRef.current) {
-            const ctx = relayCanvasRef.current.getContext('2d');
-            relayCanvasRef.current.width = img.width;
-            relayCanvasRef.current.height = img.height;
-            ctx.drawImage(img, 0, 0);
-          }
-        };
-        img.src = data.image;
+    const handleRemoteFrame = (data) => {
+      if (disposed || !data?.image || data.role === 'interviewer') return;
+      setHasRelayFrame(true);
+      hasRelayFrameRef.current = true;
+      setStreamActive(true);
+      setConnectionQuality('good');
+      const img = new Image();
+      img.onload = () => {
+        if (disposed || !relayCanvasRef.current) return;
+        const ctx = relayCanvasRef.current.getContext('2d');
+        if (!ctx) return;
+        relayCanvasRef.current.width = img.width;
+        relayCanvasRef.current.height = img.height;
+        ctx.drawImage(img, 0, 0);
+      };
+      img.src = data.image;
+    };
+
+    const handleConnectionIssue = () => {
+      if (disposed) return;
+      if (!hasRelayFrameRef.current) {
+        setConnectionQuality('disconnected');
       }
-    });
+    };
 
-    // Interviewer periodic frame relay to candidate
+    socket.on('connect', handleConnect);
+    socket.on('connect_error', handleConnectionIssue);
+    socket.on('peer_present', maybeCreateInitiatorPeer);
+    socket.on('user_joined', maybeCreateInitiatorPeer);
+    socket.on('offer', handleOffer);
+    socket.on('answer', handleAnswer);
+    socket.on('ice_candidate', handleIceCandidate);
+    socket.on('remote_frame', handleRemoteFrame);
+    if (socket.connected) handleConnect();
+
+    // Reuse a single offscreen canvas for periodic frame relay fallback
+    const tempCanvas = document.createElement('canvas');
+    tempCanvas.width = 320;
+    tempCanvas.height = 240;
+    const tempCtx = tempCanvas.getContext('2d');
+
     const relayInterval = setInterval(() => {
-      if (localVideoRef.current && localVideoRef.current.videoWidth > 0) {
+      if (disposed || !socket.connected || !tempCtx) return;
+      const vid = localVideoRef.current;
+      if (vid && vid.videoWidth > 0 && vid.readyState >= 2) {
         try {
-          const tempCanvas = document.createElement('canvas');
-          tempCanvas.width = 320;
-          tempCanvas.height = 240;
-          const ctx = tempCanvas.getContext('2d');
-          ctx.drawImage(localVideoRef.current, 0, 0, 320, 240);
+          tempCtx.drawImage(vid, 0, 0, 320, 240);
           const frameData = tempCanvas.toDataURL('image/jpeg', 0.45);
           socket.emit('relay_frame', {
-            roomId: String(roomId),
+            roomId: normalizedRoomId,
             role: 'interviewer',
             image: frameData
           });
-        } catch {}
+        } catch {
+          // Ignore transient canvas capture errors
+        }
       }
     }, 1500);
 
     return () => {
+      disposed = true;
+      peerGenRef.current += 1;
       clearInterval(relayInterval);
-      if (peerRef.current) {
-        try { peerRef.current.close(); } catch {}
+      pendingIceCandidatesRef.current = [];
+      closePeerSafely(peerRef.current);
+      peerRef.current = null;
+      if (remoteVideoEl) {
+        remoteVideoEl.srcObject = null;
       }
+      socket.off('connect', handleConnect);
+      socket.off('connect_error', handleConnectionIssue);
+      socket.off('peer_present', maybeCreateInitiatorPeer);
+      socket.off('user_joined', maybeCreateInitiatorPeer);
+      socket.off('offer', handleOffer);
+      socket.off('answer', handleAnswer);
+      socket.off('ice_candidate', handleIceCandidate);
+      socket.off('remote_frame', handleRemoteFrame);
       socket.disconnect();
+      if (socketRef.current === socket) {
+        socketRef.current = null;
+      }
     };
-  }, [roomId, localStream]);
+  }, [roomId]);
 
   // Fullscreen
   const toggleFullscreen = () => {
     if (!containerRef.current) return;
     if (!document.fullscreenElement) {
-      containerRef.current.requestFullscreen().then(() => setIsFullscreen(true)).catch(() => {});
+      containerRef.current.requestFullscreen().catch(() => {});
     } else {
-      document.exitFullscreen().then(() => setIsFullscreen(false)).catch(() => {});
+      document.exitFullscreen().catch(() => {});
     }
   };
 
@@ -292,6 +473,30 @@ const LiveStream = ({
     const s = secs % 60;
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   };
+
+  const isReconnecting = streamActive && connectionQuality === 'disconnected' && !hasRelayFrame;
+  const statusLabel = isReconnecting
+    ? 'Reconnecting...'
+    : streamActive
+      ? 'Live Video'
+      : interviewerStarted
+        ? 'Waiting for Candidate'
+        : 'Session Ready';
+  const statusColor = isReconnecting
+    ? 'var(--warning)'
+    : streamActive
+      ? 'var(--success)'
+      : 'var(--text-muted)';
+  const statusBg = isReconnecting
+    ? 'var(--warning-bg)'
+    : streamActive
+      ? 'var(--success-bg)'
+      : 'var(--bg-elevated)';
+  const statusBorder = isReconnecting
+    ? 'var(--warning-border)'
+    : streamActive
+      ? 'var(--success-border)'
+      : 'var(--border-subtle)';
 
   return (
     <div
@@ -310,15 +515,17 @@ const LiveStream = ({
       {/* Top Stream Bar */}
       <div
         style={{
-          padding: '8px 14px',
+          padding: '8px 12px',
           borderBottom: '1px solid var(--border-subtle)',
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '8px',
           background: 'var(--bg-surface)'
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
           <div style={{
             display: 'inline-flex',
             alignItems: 'center',
@@ -327,18 +534,19 @@ const LiveStream = ({
             borderRadius: '6px',
             fontSize: '11px',
             fontWeight: '600',
-            background: streamActive ? 'var(--success-bg)' : 'var(--bg-elevated)',
-            color: streamActive ? 'var(--success)' : 'var(--text-muted)',
-            border: `1px solid ${streamActive ? 'var(--success-border)' : 'var(--border-subtle)'}`
+            whiteSpace: 'nowrap',
+            background: statusBg,
+            color: statusColor,
+            border: `1px solid ${statusBorder}`
           }}>
             <span style={{
               width: '6px',
               height: '6px',
               borderRadius: '50%',
-              background: streamActive ? 'var(--success)' : 'var(--text-muted)',
-              boxShadow: streamActive ? '0 0 6px var(--success)' : 'none'
+              background: statusColor,
+              flexShrink: 0
             }} />
-            <span>{streamActive ? 'Live Video' : interviewerStarted ? 'Waiting for Candidate' : 'Session Ready'}</span>
+            <span>{statusLabel}</span>
           </div>
 
           {streamActive && (
@@ -349,7 +557,8 @@ const LiveStream = ({
               background: 'var(--bg-elevated)',
               padding: '2px 8px',
               borderRadius: '4px',
-              border: '1px solid var(--border-faint)'
+              border: '1px solid var(--border-faint)',
+              whiteSpace: 'nowrap'
             }}>
               {fmtTime(streamDuration)}
             </span>
@@ -357,8 +566,9 @@ const LiveStream = ({
         </div>
 
         {/* Video & Audio Controls */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
           <button
+            type="button"
             onClick={() => setIsSwapped(value => !value)}
             title="Switch primary video view"
             className="btn btn-ghost btn-icon btn-sm"
@@ -369,6 +579,7 @@ const LiveStream = ({
 
           {!interviewerStarted && !streamActive && (
             <button
+              type="button"
               onClick={startInterview}
               className="btn btn-primary btn-sm"
             >
@@ -378,8 +589,10 @@ const LiveStream = ({
           )}
 
           <button
+            type="button"
             onClick={toggleMute}
-            title={isMuted ? 'Unmute microphone' : 'Mute microphone'}
+            disabled={!hasAudioTrack}
+            title={!hasAudioTrack ? 'No microphone detected' : (isMuted ? 'Unmute microphone' : 'Mute microphone')}
             className={`btn btn-sm ${isMuted ? 'btn-danger-outline' : 'btn-secondary'}`}
           >
             {isMuted ? <MicOff size={13} /> : <Mic size={13} />}
@@ -387,8 +600,10 @@ const LiveStream = ({
           </button>
 
           <button
+            type="button"
             onClick={toggleVideo}
-            title={isVideoOff ? 'Turn camera on' : 'Turn camera off'}
+            disabled={!hasVideoTrack}
+            title={!hasVideoTrack ? 'No camera detected' : (isVideoOff ? 'Turn camera on' : 'Turn camera off')}
             className={`btn btn-sm ${isVideoOff ? 'btn-danger-outline' : 'btn-secondary'}`}
           >
             {isVideoOff ? <CameraOff size={13} /> : <Camera size={13} />}
@@ -396,6 +611,7 @@ const LiveStream = ({
           </button>
 
           <button
+            type="button"
             onClick={toggleFullscreen}
             title="Toggle fullscreen video"
             className="btn btn-ghost btn-icon btn-sm"
@@ -410,7 +626,7 @@ const LiveStream = ({
       <div
         style={{
           position: 'relative',
-          background: '#040711',
+          background: '#0d1117',
           height: compact ? '260px' : 'clamp(320px, 46vh, 520px)',
           display: 'flex',
           alignItems: 'center',
@@ -433,23 +649,23 @@ const LiveStream = ({
               width: '52px',
               height: '52px',
               borderRadius: '50%',
-              background: 'var(--primary-light)',
-              border: '1px solid var(--primary-border)',
+              background: 'rgba(255, 255, 255, 0.06)',
+              border: '1px solid rgba(255, 255, 255, 0.14)',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              color: 'var(--primary)'
+              color: '#94a3b8'
             }}>
               <Camera size={22} />
             </div>
             <div>
-              <div style={{ fontSize: '14px', fontWeight: '700', color: 'var(--text-primary)', marginBottom: '4px' }}>
+              <div style={{ fontSize: '14px', fontWeight: '700', color: '#f3f4f6', marginBottom: '4px' }}>
                 {interviewerStarted ? `Connecting to ${candidateName || 'candidate'}...` : 'Ready to start the video stream'}
               </div>
-              <div style={{ fontSize: '12px', color: 'var(--text-muted)', lineHeight: 1.5 }}>
+              <div style={{ fontSize: '12px', color: '#94a3b8', lineHeight: 1.5 }}>
                 {interviewerStarted
-                  ? 'Waiting for candidate to open exam terminal and activate their camera feed.'
-                  : 'Click "Start Interview Broadcast" to signal the candidate and begin two-way video.'}
+                  ? 'Waiting for the candidate to join and enable their camera.'
+                  : 'Click "Start Interview Broadcast" to invite the candidate to join the video call.'}
               </div>
             </div>
           </div>
@@ -460,6 +676,7 @@ const LiveStream = ({
           ref={videoRef}
           autoPlay
           playsInline
+          muted={Boolean(remoteMuted)}
           style={{
             position: 'absolute',
             inset: isSwapped ? '12px auto auto 12px' : 0,
@@ -469,7 +686,7 @@ const LiveStream = ({
             borderRadius: isSwapped ? 8 : 0,
             border: isSwapped ? '2px solid var(--primary)' : 'none',
             opacity: streamActive && !hasRelayFrame ? 1 : 0,
-            transition: 'opacity 0.2s ease',
+            transition: 'opacity 150ms cubic-bezier(0.2, 0, 0, 1)',
             zIndex: isSwapped ? 10 : 1
           }}
         />
@@ -496,20 +713,19 @@ const LiveStream = ({
             position: 'absolute',
             top: 12,
             left: 12,
-            background: 'rgba(9, 13, 22, 0.75)',
-            backdropFilter: 'blur(8px)',
-            border: '1px solid var(--border-subtle)',
+            background: 'rgba(15, 17, 21, 0.82)',
+            border: '1px solid rgba(255, 255, 255, 0.14)',
             borderRadius: '6px',
             padding: '4px 10px',
             fontSize: '11px',
             fontWeight: '600',
-            color: 'var(--text-primary)',
+            color: '#f3f4f6',
             display: 'flex',
             alignItems: 'center',
             gap: '6px',
             zIndex: 5
           }}>
-            <User size={12} style={{ color: 'var(--text-muted)' }} />
+            <User size={12} style={{ color: '#94a3b8' }} />
             <span>{candidateName || 'Candidate'}</span>
           </div>
         )}
@@ -527,10 +743,10 @@ const LiveStream = ({
               height: isSwapped ? '100%' : 'clamp(95px, 11vw, 140px)',
               borderRadius: isSwapped ? 0 : '8px',
               overflow: 'hidden',
-              border: isSwapped ? 'none' : '2px solid var(--border-medium)',
-              boxShadow: isSwapped ? 'none' : 'var(--shadow-lg)',
+              border: isSwapped ? 'none' : '1px solid rgba(255, 255, 255, 0.2)',
+              boxShadow: isSwapped ? 'none' : 'var(--shadow-md)',
               zIndex: isSwapped ? 1 : 10,
-              background: '#09101d'
+              background: '#0d1117'
             }}
           >
             <video
@@ -553,8 +769,8 @@ const LiveStream = ({
                 flexDirection: 'column',
                 alignItems: 'center',
                 justifyContent: 'center',
-                background: 'var(--bg-card)',
-                color: 'var(--text-muted)',
+                background: '#14171c',
+                color: '#94a3b8',
                 gap: 4
               }}>
                 <CameraOff size={18} />
@@ -567,11 +783,11 @@ const LiveStream = ({
               left: 6,
               fontSize: 10,
               fontWeight: 700,
-              color: '#ffffff',
-              background: 'rgba(0, 0, 0, 0.65)',
+              color: '#f3f4f6',
+              background: 'rgba(15, 17, 21, 0.78)',
               padding: '2px 6px',
               borderRadius: 4,
-              letterSpacing: 0.5
+              letterSpacing: '0.04em'
             }}>
               YOU {isMuted ? '• Muted' : ''}
             </div>

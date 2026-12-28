@@ -27,14 +27,15 @@ class ErrorBoundary extends Component {
       return (
         <div style={{
           minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center',
-          background: '#09090b', color: '#ffffff', padding: 24, textAlign: 'center'
+          background: 'var(--bg-page, #0f1115)', color: 'var(--text-primary, #f3f4f6)', padding: 24, textAlign: 'center'
         }}>
-          <div style={{ maxWidth: 480, padding: 32, background: '#121217', borderRadius: 14, border: '1px solid rgba(255,255,255,0.1)' }}>
-            <h2 style={{ fontSize: 18, fontWeight: 700, margin: '0 0 8px', color: '#ef4444' }}>Application Error</h2>
-            <p style={{ fontSize: 13, color: '#a1a1aa', margin: '0 0 16px' }}>
+          <div style={{ maxWidth: 480, width: '100%', padding: 32, background: 'var(--bg-card, #171a21)', borderRadius: 12, border: '1px solid var(--border-medium, rgba(255,255,255,0.14))', boxShadow: 'var(--shadow-lg)' }}>
+            <h2 style={{ fontSize: 18, fontWeight: 700, margin: '0 0 8px', color: 'var(--danger, #f87171)' }}>Application Error</h2>
+            <p style={{ fontSize: 13, color: 'var(--text-muted, #94a3b8)', margin: '0 0 18px', lineHeight: 1.5 }}>
               {this.state.error?.message || 'An unexpected error occurred.'}
             </p>
             <button
+              type="button"
               onClick={() => { window.location.href = '/'; }}
               className="btn btn-primary"
               style={{ width: '100%' }}

@@ -1,10 +1,58 @@
-// Vercel Serverless Function: AI Evaluation (Hybrid Engine)
-// If GEMINI_API_KEY is configured on Vercel, utilizes Google Gemini 2.5 Flash.
-// If no key is configured, seamlessly generates an objective, comprehensive evaluation
-// via the ProctorAI Smart Synthesis Engine with zero setup or API key requirement.
+// Serverless Function: AI Evaluation (Hybrid Engine)
+// Uses live AI evaluation when available, with automatic fallback to the built-in evaluation engine.
+
+function setSecurityHeaders(res) {
+  if (typeof res?.setHeader === 'function') {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Cache-Control', 'no-store');
+  }
+}
+
+function cleanJsonText(rawText) {
+  if (!rawText || typeof rawText !== 'string') return '';
+  return rawText.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+}
+
+function sanitizeError(msg, secret) {
+  const text = String(msg || 'An error occurred');
+  if (secret && secret.length > 4) {
+    const escaped = secret.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return text.replace(new RegExp(escaped, 'g'), '[REDACTED_API_KEY]');
+  }
+  return text;
+}
+
+function getGeminiApiKey() {
+  const apiKey = (
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    ''
+  ).trim();
+  if (
+    !apiKey ||
+    apiKey.includes('<') ||
+    apiKey === 'your-api-key-here' ||
+    apiKey === 'your_api_key_here' ||
+    apiKey === 'your_gemini_api_key_here'
+  ) {
+    return null;
+  }
+  return apiKey;
+}
+
+function parseBody(body) {
+  if (!body) return {};
+  if (typeof body === 'string') {
+    try { return JSON.parse(body); } catch { return {}; }
+  }
+  return typeof body === 'object' ? body : {};
+}
 
 function analyzeCodeSnippet(code, questionTitle = 'Coding Problem') {
-  const cleanCode = (code || '').trim();
+  const cleanCode = (typeof code === 'string' ? code : String(code || '')).trim();
   const lines = cleanCode.split('\n').filter(l => l.trim().length > 0);
   const isDefaultOrEmpty = cleanCode.length === 0 ||
     cleanCode.includes('// Waiting for candidate') ||
@@ -47,7 +95,9 @@ function analyzeCodeSnippet(code, questionTitle = 'Coding Problem') {
   if (hasCondition) correctness += 1;
   if (hasEdgeCheck) correctness += 1;
 
-  if (hasLoop && !cleanCode.includes('for (let i = 0') && cleanCode.includes('for (let j = 0')) {
+  const loopMatches = cleanCode.match(/\b(for|while)\s*\(/g) || [];
+  const hasNestedLoop = loopMatches.length >= 2 && /\b(for|while)\s*\([^)]*\)\s*\{[\s\S]*?\b(for|while)\s*\(/.test(cleanCode);
+  if (hasNestedLoop) {
     efficiency -= 1;
   } else if (hasDataStructure && hasLoop) {
     efficiency += 1;
@@ -91,17 +141,25 @@ function generateSmartEvaluation({
   jobRole = 'Software Engineer',
   trustScore = 100
 } = {}) {
-  const normScore = Math.min(100, Math.max(0, Math.round(Number(trustScore) || 100)));
+  const hasExplicitTrust = trustScore !== null && trustScore !== undefined && String(trustScore).trim() !== '';
+  const parsedTrust = hasExplicitTrust ? Number(trustScore) : NaN;
+  const normScore = Number.isFinite(parsedTrust) ? Math.min(100, Math.max(0, Math.round(parsedTrust))) : 100;
 
-  const evaluatedQuestions = questions && questions.length > 0
+  const evaluatedQuestions = Array.isArray(questions) && questions.length > 0
     ? questions
     : [{ title: 'Core Technical Problem Solving', difficulty: 'medium', topic: 'Algorithms & Architecture', description: 'Technical coding assessment' }];
 
   const perQuestion = evaluatedQuestions.map((q, idx) => {
-    const code = submissions[idx] || (submissions.length === 1 ? submissions[0] : '');
-    const analysis = analyzeCodeSnippet(code, q.title || `Problem ${idx + 1}`);
+    let code = '';
+    if (Array.isArray(submissions)) {
+      code = submissions[idx] ?? (submissions.length === 1 && evaluatedQuestions.length === 1 ? submissions[0] : '');
+    } else if (submissions && typeof submissions === 'object') {
+      const qId = q && (q._id || q.id);
+      code = (qId && submissions[String(qId)]) ?? submissions[String(idx)] ?? '';
+    }
+    const analysis = analyzeCodeSnippet(code, q?.title || `Problem ${idx + 1}`);
     return {
-      questionTitle: q.title || `Exercise ${idx + 1}`,
+      questionTitle: q?.title || `Exercise ${idx + 1}`,
       ...analysis
     };
   });
@@ -113,13 +171,13 @@ function generateSmartEvaluation({
   const techSubScore = Math.round(((avgCorrectness * 0.4) + (avgEfficiency * 0.3) + (avgQuality * 0.3)) * 10);
   const overallScore = Math.round((techSubScore * 0.7) + (normScore * 0.3));
 
-  let technicalLevel = 'Mid-Level';
+  let technicalLevel;
   if (overallScore >= 88) technicalLevel = 'Senior';
   else if (overallScore >= 78) technicalLevel = 'Mid-Senior';
   else if (overallScore >= 65) technicalLevel = 'Mid-Level';
   else technicalLevel = 'Junior';
 
-  let recommendation = 'hire';
+  let recommendation;
   if (overallScore >= 75 && normScore >= 70) recommendation = 'hire';
   else if (overallScore >= 60 && normScore >= 50) recommendation = 'consider';
   else recommendation = 'reject';
@@ -158,28 +216,26 @@ function generateSmartEvaluation({
 }
 
 export default async function handler(req, res) {
+  setSecurityHeaders(res);
   if (req.method !== 'POST') {
     return res.status(405).json({ success: false, error: 'Method Not Allowed' });
   }
 
-  const apiKey = (
-    process.env.GEMINI_API_KEY ||
-    process.env.GOOGLE_GEMINI_API_KEY ||
-    process.env.GOOGLE_API_KEY ||
-    ''
-  ).trim();
+  const apiKey = getGeminiApiKey();
 
   const {
-    interviewId,
     submissions = [],
     questions = [],
     candidateName = 'Candidate',
     jobRole = 'Software Engineer',
     trustScore = 100
-  } = req.body || {};
+  } = parseBody(req.body);
+
+  const safeQuestions = Array.isArray(questions) ? questions : [];
+  const safeSubmissions = Array.isArray(submissions) || (submissions && typeof submissions === 'object') ? submissions : [];
 
   // 1. If key is configured, attempt live Google Gemini call
-  if (apiKey && apiKey !== 'your_gemini_api_key_here') {
+  if (apiKey) {
     try {
       const prompt = `You are an expert technical interviewer evaluating a software engineering candidate. 
 Evaluate the following code submissions objectively and return a JSON response.
@@ -189,12 +245,12 @@ Role: ${jobRole}
 Session Integrity Score: ${trustScore}%
 
 Questions and Submissions:
-${questions.map((q, i) => `
-Question ${i+1}: ${q.title} (${q.difficulty}, ${q.topic})
-Description: ${q.description}
+${safeQuestions.map((q, i) => `
+Question ${i+1}: ${q?.title || `Question ${i+1}`} (${q?.difficulty || 'medium'}, ${q?.topic || 'General'})
+Description: ${q?.description || ''}
 Candidate's Answer: 
 \`\`\`
-${submissions[i] || '(No answer provided)'}
+${Array.isArray(safeSubmissions) ? (safeSubmissions[i] || '(No answer provided)') : (safeSubmissions[q?._id || q?.id || i] || '(No answer provided)')}
 \`\`\`
 `).join('\n---\n')}
 
@@ -228,28 +284,32 @@ Return a JSON object with this exact structure:
           body: JSON.stringify({
             contents: [{ parts: [{ text: prompt }] }],
             generationConfig: { responseMimeType: 'application/json' }
-          })
+          }),
+          signal: AbortSignal.timeout(20000)
         }
       );
 
-      const geminiData = await geminiRes.json();
+      const geminiData = await geminiRes.json().catch(() => ({}));
       if (geminiRes.ok) {
         const text = geminiData.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text) {
-          const evaluation = JSON.parse(text);
-          evaluation.source = 'gemini';
-          return res.status(200).json({ success: true, source: 'gemini', evaluation });
+        const cleaned = cleanJsonText(text);
+        if (cleaned) {
+          const evaluation = JSON.parse(cleaned);
+          if (evaluation && typeof evaluation === 'object' && !Array.isArray(evaluation)) {
+            evaluation.source = 'gemini';
+            return res.status(200).json({ success: true, source: 'gemini', evaluation });
+          }
         }
       }
     } catch (geminiErr) {
-      console.warn('Gemini evaluation request failed in serverless handler, using Smart Engine fallback:', geminiErr);
+      console.warn('Gemini evaluation request failed in serverless handler, using Smart Engine fallback:', sanitizeError(geminiErr?.message, apiKey));
     }
   }
 
   // 2. Fallback to Smart Evaluation Synthesis Engine
   const evaluation = generateSmartEvaluation({
-    submissions,
-    questions,
+    submissions: safeSubmissions,
+    questions: safeQuestions,
     candidateName,
     jobRole,
     trustScore

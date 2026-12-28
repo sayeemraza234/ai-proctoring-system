@@ -12,28 +12,37 @@
 const mongoose = require('mongoose');
 const dns = require('dns');
 
-// On Windows, local router DNS often fails SRV records with ECONNREFUSED.
-// Using Google and Cloudflare DNS resolvers fixes Atlas SRV lookups reliably.
-try {
-    dns.setServers(['8.8.8.8', '1.1.1.1']);
-} catch {}
+function sanitizeMongoUri(uri) {
+    if (!uri || typeof uri !== 'string') return '';
+    return uri.replace(/\/\/([^:/?#\s]+):([^@/?#\s]+)@/, '//$1:***@');
+}
 
 async function startMongoDB() {
     const MONGO_URI = process.env.MONGO_URI || '';
 
     // ── Option 1: Explicit URI in .env (Atlas or custom host) ───────────────
     if (MONGO_URI && MONGO_URI.trim()) {
-        const isAtlas = MONGO_URI.includes('mongodb.net') || MONGO_URI.includes('mongodb+srv://');
+        const trimmedUri = MONGO_URI.trim();
+        const isSrv = trimmedUri.includes('mongodb+srv://');
+        const isAtlas = trimmedUri.includes('mongodb.net') || isSrv;
         console.log('📡 Connecting to MongoDB URI from .env...');
         if (isAtlas) console.log('   ☁️  MongoDB Atlas detected');
 
+        // On Windows, local router DNS often fails SRV records with ECONNREFUSED.
+        // Only override DNS resolvers when connecting to an Atlas SRV URI.
+        if (isSrv) {
+            try {
+                dns.setServers(['8.8.8.8', '1.1.1.1']);
+            } catch {}
+        }
+
         try {
-            await mongoose.connect(MONGO_URI, {
+            await mongoose.connect(trimmedUri, {
                 serverSelectionTimeoutMS: 15000,
                 connectTimeoutMS: 15000
             });
-            console.log('✅ Connected to MongoDB:', isAtlas ? 'Atlas Cloud ☁️' : MONGO_URI.split('@')[1] || MONGO_URI);
-            return MONGO_URI;
+            console.log('✅ Connected to MongoDB:', isAtlas ? 'Atlas Cloud ☁️' : sanitizeMongoUri(trimmedUri));
+            return sanitizeMongoUri(trimmedUri);
         } catch (err) {
             console.warn('⚠️  MongoDB URI connection failed:', err.message.split('\n')[0]);
             if (isAtlas) {
@@ -43,9 +52,9 @@ async function startMongoDB() {
                 console.warn('   • Make sure your cluster is NOT paused (click "Resume" if needed)');
                 console.warn('   • Verify username/password in the MONGO_URI');
                 console.warn('');
-                console.warn('   ⚠️  In-memory fallback is disabled unless ALLOW_IN_MEMORY_DB=true.');
+                console.warn('   ⚠️  In-memory fallback is disabled unless ALLOW_IN_MEMORY_DB=true (or non-production default).');
             }
-            // Always fall through — never crash the app
+            // Fall through to local / optional dev fallback
         }
     }
 
@@ -59,12 +68,19 @@ async function startMongoDB() {
         console.log('✅ Connected to local MongoDB at', localUri);
         return localUri;
     } catch {
-        console.warn('⚠️  Local MongoDB not available. Using in-memory fallback...');
+        console.warn('⚠️  Local MongoDB not available.');
     }
 
-    if (process.env.NODE_ENV === 'production' && process.env.ALLOW_IN_MEMORY_DB !== 'true') {
-        throw new Error('Persistent MongoDB is required in production. Set MONGO_URI or explicitly enable ALLOW_IN_MEMORY_DB for local development only.');
+    const allowInMemoryEnv = String(process.env.ALLOW_IN_MEMORY_DB || '').trim().toLowerCase();
+    const inMemoryDisabled =
+        allowInMemoryEnv === 'false' ||
+        (process.env.NODE_ENV === 'production' && allowInMemoryEnv !== 'true');
+
+    if (inMemoryDisabled) {
+        throw new Error('Persistent MongoDB is required. Set MONGO_URI, start local MongoDB, or explicitly set ALLOW_IN_MEMORY_DB=true for local development only.');
     }
+
+    console.warn('   Using in-memory fallback for local development...');
 
     // ── Option 3: Explicit local development fallback ───────────────────────
     try {
@@ -84,10 +100,18 @@ async function startMongoDB() {
         console.log('   ════════════════════════════════════════════════════════════');
         console.log('');
 
-        // Graceful cleanup
-        process.on('exit', () => { try { mongod.stop(); } catch {} });
-        process.on('SIGINT', () => { try { mongod.stop(); } catch {} process.exit(0); });
-        process.on('SIGTERM', () => { try { mongod.stop(); } catch {} process.exit(0); });
+        // Graceful cleanup (awaited on signals to prevent orphan mongod processes)
+        let stopping = false;
+        const stopMemoryServer = async (signal) => {
+            if (stopping) return;
+            stopping = true;
+            try { await mongoose.disconnect(); } catch {}
+            try { await mongod.stop(); } catch {}
+            if (signal) process.exit(0);
+        };
+        process.on('exit', () => { if (!stopping) { try { mongod.stop(); } catch {} } });
+        process.once('SIGINT', () => { stopMemoryServer('SIGINT'); });
+        process.once('SIGTERM', () => { stopMemoryServer('SIGTERM'); });
 
         return uri;
     } catch (memErr) {

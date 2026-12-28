@@ -1,7 +1,14 @@
-// Vercel Serverless Function: AI Question Generation Proxy (Hybrid Engine)
-// If GEMINI_API_KEY is configured on Vercel, utilizes Google Gemini 2.5 Flash.
-// If no key is configured, seamlessly generates high-quality technical questions
-// via the ProctorAI Smart Synthesis Engine with zero setup or API key requirement.
+// Serverless Function: AI Question Generation (Hybrid Engine)
+// Uses live AI generation when available, with automatic fallback to the built-in question catalog.
+
+function setSecurityHeaders(res) {
+  if (typeof res?.setHeader === 'function') {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Cache-Control', 'no-store');
+  }
+}
 
 const QUESTION_CATALOG = [
   {
@@ -198,9 +205,57 @@ What will be the exact logged sequence in Node.js?`,
   }
 ];
 
+function cleanJsonText(rawText) {
+  if (!rawText || typeof rawText !== 'string') return '';
+  return rawText.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+}
+
+function sanitizeError(msg, secret) {
+  const text = String(msg || 'An error occurred');
+  if (secret && secret.length > 4) {
+    const escaped = secret.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return text.replace(new RegExp(escaped, 'g'), '[REDACTED_API_KEY]');
+  }
+  return text;
+}
+
+function getGeminiApiKey() {
+  const apiKey = (
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    ''
+  ).trim();
+  if (
+    !apiKey ||
+    apiKey.includes('<') ||
+    apiKey === 'your-api-key-here' ||
+    apiKey === 'your_api_key_here' ||
+    apiKey === 'your_gemini_api_key_here'
+  ) {
+    return null;
+  }
+  return apiKey;
+}
+
+function parseBody(body) {
+  if (!body) return {};
+  if (typeof body === 'string') {
+    try { return JSON.parse(body); } catch { return {}; }
+  }
+  return typeof body === 'object' ? body : {};
+}
+
 function generateSmartQuestions({ jobRole = 'Software Engineer', jobLevel = 'senior', topics = [], count = 3 } = {}) {
-  const normalizedTopics = Array.isArray(topics) ? topics.map(t => String(t).toLowerCase()) : [];
-  const normalizedLevel = String(jobLevel).toLowerCase();
+  const normalizedTopics = Array.isArray(topics)
+    ? topics.map(t => String(t ?? '').trim().toLowerCase()).filter(Boolean)
+    : (typeof topics === 'string' && topics.trim() ? topics.split(',').map(t => t.trim().toLowerCase()).filter(Boolean) : []);
+  const normalizedLevel = String(jobLevel ?? 'senior').trim().toLowerCase();
+  const normalizedRole = String(jobRole ?? 'Software Engineer').trim().toLowerCase();
+  const parsedCount = Number(count);
+  const safeCount = Number.isFinite(parsedCount)
+    ? Math.min(QUESTION_CATALOG.length, Math.max(1, Math.floor(parsedCount)))
+    : 3;
 
   const scored = QUESTION_CATALOG.map(q => {
     let score = 0;
@@ -211,14 +266,14 @@ function generateSmartQuestions({ jobRole = 'Software Engineer', jobLevel = 'sen
       }
     }
     if (q.levels.includes(normalizedLevel)) score += 3;
-    if (q.roles.some(r => jobRole.toLowerCase().includes(r.toLowerCase()))) score += 2;
+    if (normalizedRole && q.roles.some(r => normalizedRole.includes(r.toLowerCase()))) score += 2;
     score += Math.random() * 4;
     return { ...q, score };
   });
 
   scored.sort((a, b) => b.score - a.score);
 
-  return scored.slice(0, Math.max(1, count)).map(q => ({
+  return scored.slice(0, safeCount).map(q => ({
     title: q.title,
     description: q.description,
     type: q.category,
@@ -233,28 +288,27 @@ function generateSmartQuestions({ jobRole = 'Software Engineer', jobLevel = 'sen
 }
 
 export default async function handler(req, res) {
+  setSecurityHeaders(res);
   if (req.method !== 'POST') {
     return res.status(405).json({ success: false, error: 'Method Not Allowed' });
   }
 
-  const apiKey = (
-    process.env.GEMINI_API_KEY ||
-    process.env.GOOGLE_GEMINI_API_KEY ||
-    process.env.GOOGLE_API_KEY ||
-    ''
-  ).trim();
+  const apiKey = getGeminiApiKey();
 
   const {
     jobRole = 'Software Engineer',
     jobLevel = 'senior',
     topics = ['Algorithms', 'System Design'],
     count = 3
-  } = req.body || {};
+  } = parseBody(req.body);
+
+  const parsedCount = Number(count);
+  const safeCount = Number.isFinite(parsedCount) ? Math.min(10, Math.max(1, Math.floor(parsedCount))) : 3;
 
   // 1. If key is available, attempt live Google Gemini call
-  if (apiKey && apiKey !== 'your_gemini_api_key_here') {
+  if (apiKey) {
     try {
-      const prompt = `Generate ${count} technical interview questions for a ${jobLevel}-level ${jobRole} position.
+      const prompt = `Generate ${safeCount} technical interview questions for a ${jobLevel}-level ${jobRole} position.
 Focus topics: ${Array.isArray(topics) ? topics.join(', ') : topics}.
 
 Return a JSON array where each item has:
@@ -276,25 +330,29 @@ Return a JSON array where each item has:
           body: JSON.stringify({
             contents: [{ parts: [{ text: prompt }] }],
             generationConfig: { responseMimeType: 'application/json' }
-          })
+          }),
+          signal: AbortSignal.timeout(20000)
         }
       );
 
-      const geminiData = await geminiRes.json();
+      const geminiData = await geminiRes.json().catch(() => ({}));
       if (geminiRes.ok) {
         const text = geminiData.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text) {
-          const questions = JSON.parse(text);
-          return res.status(200).json({ success: true, source: 'gemini', questions });
+        const cleaned = cleanJsonText(text);
+        if (cleaned) {
+          const questions = JSON.parse(cleaned);
+          if (Array.isArray(questions)) {
+            return res.status(200).json({ success: true, source: 'gemini', questions });
+          }
         }
       }
     } catch (geminiErr) {
-      console.warn('Gemini request failed in serverless handler, using Smart Question Engine fallback:', geminiErr);
+      console.warn('Gemini request failed in serverless handler, using Smart Question Engine fallback:', sanitizeError(geminiErr?.message, apiKey));
     }
   }
 
   // 2. Fallback to Smart Question Engine
-  const questions = generateSmartQuestions({ jobRole, jobLevel, topics, count });
+  const questions = generateSmartQuestions({ jobRole, jobLevel, topics, count: safeCount });
   return res.status(200).json({
     success: true,
     source: 'smart_synthesis_engine',

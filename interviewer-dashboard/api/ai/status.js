@@ -1,7 +1,22 @@
-// Vercel Serverless Function: AI Status
-// Returns configuration status and masked key without ever leaking secrets.
+// Serverless Function: AI Availability Status
+// Returns only clean non-secret availability status without exposing keys, models, or hosting details.
+
+function setSecurityHeaders(res) {
+  if (typeof res?.setHeader === 'function') {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Cache-Control', 'no-store');
+  }
+}
 
 export default function handler(req, res) {
+  setSecurityHeaders(res);
+
+  if (req.method && req.method !== 'GET') {
+    return res.status(405).json({ success: false, error: 'Method Not Allowed' });
+  }
+
   const apiKey = (
     process.env.GEMINI_API_KEY ||
     process.env.GOOGLE_GEMINI_API_KEY ||
@@ -9,19 +24,16 @@ export default function handler(req, res) {
     ''
   ).trim();
 
-  const isConfigured = Boolean(apiKey && apiKey !== 'your_gemini_api_key_here');
-  let maskedKey = null;
-  if (isConfigured) {
-    maskedKey = apiKey.startsWith('AIzaSy')
-      ? `AIzaSy...${apiKey.slice(-4)}`
-      : `${apiKey.slice(0, 4)}...${apiKey.slice(-4)}`;
-  }
+  const aiEnabled = Boolean(
+    apiKey &&
+    !apiKey.includes('<') &&
+    apiKey !== 'your-api-key-here' &&
+    apiKey !== 'your_api_key_here' &&
+    apiKey !== 'your_gemini_api_key_here'
+  );
 
   return res.status(200).json({
-    configured: isConfigured,
-    provider: 'Google Gemini',
-    model: 'gemini-2.5-flash',
-    maskedKey,
-    runtime: 'Vercel Serverless Function'
+    aiEnabled,
+    mode: aiEnabled ? 'live' : 'standard'
   });
 }

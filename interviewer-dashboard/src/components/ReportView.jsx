@@ -5,9 +5,18 @@ import {
 } from 'recharts';
 import {
   Download, FileText, Loader, AlertTriangle, Users,
-  TrendingDown, Award, Calendar, Clock, Code,
-  ChevronDown, ChevronUp, X, CheckCircle, Sparkles, Shield
+  TrendingDown, Award, Calendar, Code,
+  ChevronDown, ChevronUp, X, Sparkles
 } from 'lucide-react';
+
+const getAuthHeaders = (extra = {}) => {
+  try {
+    const token = localStorage.getItem('proctorai_token');
+    return token ? { Authorization: `Bearer ${token}`, ...extra } : { ...extra };
+  } catch {
+    return { ...extra };
+  }
+};
 
 const BACKEND = import.meta.env.VITE_BACKEND_URL
   || (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
@@ -16,21 +25,33 @@ const BACKEND = import.meta.env.VITE_BACKEND_URL
           ? `https://${window.location.hostname.replace('.loca.lt', '-api.loca.lt')}`
           : 'https://ai-proctoring-system-8nma.onrender.com'));
 
+const getScore = (value) => {
+  const num = Number(value ?? 100);
+  if (!Number.isFinite(num)) return 100;
+  return Math.min(100, Math.max(0, num));
+};
+
+const csvCell = (val) => {
+  const str = String(val ?? '');
+  return `"${str.replace(/"/g, '""')}"`;
+};
+
 function TrustIndicator({ score }) {
-  const color = score >= 80 ? 'var(--success)' : score >= 50 ? 'var(--warning)' : 'var(--danger)';
-  const label = score >= 80 ? 'Optimal' : score >= 50 ? 'Moderate' : 'Critical';
+  const safeScore = Math.round(getScore(score));
+  const color = safeScore >= 80 ? 'var(--success)' : safeScore >= 50 ? 'var(--warning)' : 'var(--danger)';
+  const label = safeScore >= 80 ? 'Optimal' : safeScore >= 50 ? 'Moderate' : 'Critical';
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
       <div style={{ width: '38px', height: '38px', borderRadius: '50%', position: 'relative', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
         <svg width="38" height="38" viewBox="0 0 38 38" style={{ position: 'absolute', transform: 'rotate(-90deg)' }}>
           <circle cx="19" cy="19" r="15" fill="none" stroke="var(--border-subtle)" strokeWidth="3" />
           <circle cx="19" cy="19" r="15" fill="none" stroke={color} strokeWidth="3"
-            strokeDasharray={`${(score / 100) * 94.2} 94.2`} strokeLinecap="round" />
+            strokeDasharray={`${(safeScore / 100) * 94.2} 94.2`} strokeLinecap="round" />
         </svg>
-        <span style={{ fontSize: '11px', fontWeight: '800', color, fontFamily: "'JetBrains Mono', monospace", position: 'relative', zIndex: 1 }}>{Math.round(score)}</span>
+        <span style={{ fontSize: '11px', fontWeight: '700', color, fontFamily: "'JetBrains Mono', monospace", position: 'relative', zIndex: 1 }}>{safeScore}</span>
       </div>
       <div>
-        <p style={{ fontSize: '13px', fontWeight: '700', color, margin: 0 }}>{score}%</p>
+        <p style={{ fontSize: '13px', fontWeight: '700', color, margin: 0 }}>{safeScore}%</p>
         <p style={{ fontSize: '10px', color: 'var(--text-muted)', margin: 0 }}>{label}</p>
       </div>
     </div>
@@ -40,7 +61,7 @@ function TrustIndicator({ score }) {
 const CustomTooltip = ({ active, payload, label }) => {
   if (!active || !payload?.length) return null;
   return (
-    <div style={{ background: 'var(--bg-elevated)', border: '1px solid var(--border-medium)', borderRadius: '8px', padding: '8px 12px', boxShadow: 'var(--shadow-md)' }}>
+    <div style={{ background: 'var(--bg-card)', border: '1px solid var(--border-medium)', borderRadius: '8px', padding: '8px 12px', boxShadow: 'var(--shadow-md)' }}>
       <p style={{ fontSize: '12px', fontWeight: '600', color: 'var(--text-primary)', marginBottom: '4px' }}>{label}</p>
       {payload.map((p, i) => (
         <p key={i} style={{ fontSize: '11px', color: p.color, margin: '2px 0' }}>{p.name}: <strong>{p.value}</strong></p>
@@ -52,6 +73,7 @@ const CustomTooltip = ({ active, payload, label }) => {
 const ReportView = () => {
   const [reportsData, setReportsData] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [fetchError, setFetchError] = useState('');
   const [selectedSession, setSelectedSession] = useState(null);
   const [sortField, setSortField] = useState('date');
   const [sortDir, setSortDir] = useState('desc');
@@ -61,37 +83,52 @@ const ReportView = () => {
   const [aiError, setAiError] = useState('');
 
   useEffect(() => {
+    let active = true;
     const fetchReports = async () => {
       try {
-        const res = await fetch(`${BACKEND}/api/reports`);
-        if (res.ok) setReportsData(await res.json());
-      } catch (err) {
-        console.error('Failed to fetch reports:', err);
+        const res = await fetch(`${BACKEND}/api/reports`, { headers: getAuthHeaders() });
+        if (!res.ok) {
+          if (active) setFetchError('Unable to load session reports from the server.');
+          return;
+        }
+        const data = await res.json();
+        if (active) {
+          setReportsData(Array.isArray(data) ? data : []);
+          setFetchError('');
+        }
+      } catch {
+        if (active) setFetchError('Unable to load session reports right now. Please try again.');
       } finally {
-        setIsLoading(false);
+        if (active) setIsLoading(false);
       }
     };
     fetchReports();
+    return () => { active = false; };
   }, []);
 
   useEffect(() => {
-    if (selectedSession) {
-      setAiError('');
-      if (selectedSession.aiEvaluation) {
-        try {
-          const parsed = JSON.parse(selectedSession.aiEvaluation);
-          setAiEvalResult({
-            perQuestion: parsed,
-            overallScore: selectedSession.aiOverallScore,
-            summary: selectedSession.aiSummary
-          });
-        } catch {
-          setAiEvalResult(null);
-        }
-      } else {
+    if (!selectedSession) return undefined;
+    setAiError('');
+    if (selectedSession.aiEvaluation) {
+      try {
+        const parsed = JSON.parse(selectedSession.aiEvaluation);
+        setAiEvalResult({
+          perQuestion: Array.isArray(parsed) ? parsed : [],
+          overallScore: selectedSession.aiOverallScore,
+          summary: selectedSession.aiSummary
+        });
+      } catch {
         setAiEvalResult(null);
       }
+    } else {
+      setAiEvalResult(null);
     }
+
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setSelectedSession(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, [selectedSession]);
 
   const runAiEvaluationInModal = async (session) => {
@@ -100,49 +137,76 @@ const ReportView = () => {
     try {
       let parsedSubmissions = {};
       try {
-        parsedSubmissions = session.codeSubmissions ? JSON.parse(session.codeSubmissions) : {};
+        const raw = session.codeSubmissions ? JSON.parse(session.codeSubmissions) : {};
+        parsedSubmissions = raw && typeof raw === 'object' ? raw : {};
       } catch {}
-      const questionsList = session.questions || [];
+      const questionsList = Array.isArray(session.questions) ? session.questions : [];
 
       const res = await fetch(`${BACKEND}/api/ai/evaluate`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           interviewId: session.interviewId,
-          submissions: questionsList.map(q => parsedSubmissions[q._id] || ''),
+          candidateName: session.fullname || session.name || 'Candidate',
+          jobRole: session.jobRole || 'Software Engineer',
+          trustScore: getScore(session.trustScore),
+          submissions: questionsList.map((q, i) => parsedSubmissions[q._id] ?? parsedSubmissions[i] ?? ''),
           questions: questionsList.map(q => ({ title: q.title, description: q.description, difficulty: q.difficulty, topic: q.topic }))
         })
       });
-      const data = await res.json();
-      if (data.success) {
-        setAiEvalResult(data.evaluation);
-        session.aiOverallScore = data.evaluation.overallScore;
-        session.aiSummary = data.evaluation.summary;
-        session.aiEvaluation = JSON.stringify(data.evaluation.perQuestion);
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success && data.evaluation) {
+        const evalPayload = data.evaluation;
+        const evalJson = JSON.stringify(Array.isArray(evalPayload.perQuestion) ? evalPayload.perQuestion : []);
+        setAiEvalResult(evalPayload);
+        setSelectedSession(prev => prev && prev.interviewId === session.interviewId ? {
+          ...prev,
+          aiOverallScore: evalPayload.overallScore,
+          aiSummary: evalPayload.summary,
+          aiEvaluation: evalJson
+        } : prev);
         setReportsData(prev => prev.map(r => r.interviewId === session.interviewId ? {
           ...r,
-          aiOverallScore: data.evaluation.overallScore,
-          aiSummary: data.evaluation.summary,
-          aiEvaluation: JSON.stringify(data.evaluation.perQuestion)
+          aiOverallScore: evalPayload.overallScore,
+          aiSummary: evalPayload.summary,
+          aiEvaluation: evalJson
         } : r));
       } else {
-        setAiError(data.message || 'AI evaluation failed. Check GEMINI_API_KEY.');
+        setAiError(
+          res.status === 429
+            ? 'Too many requests. Please wait a moment and try again.'
+            : (data.error || 'Unable to complete the evaluation right now. Please try again.')
+        );
       }
     } catch {
-      setAiError('Network error during evaluation.');
+      setAiError('Unable to reach the evaluation service. Please try again.');
+    } finally {
+      setIsEvaluating(false);
     }
-    setIsEvaluating(false);
   };
 
   const handleExportCSV = () => {
     if (reportsData.length === 0) return;
     const headers = ['Candidate', 'Full Name', 'Trust Score (%)', 'Anomalies', 'Status', 'Date', 'Duration (s)'];
-    const rows = reportsData.map(r => [r.name, r.fullname || '', r.trustScore, r.anomalies, r.status, r.date ? new Date(r.date).toLocaleDateString() : '', r.duration || 0]);
-    const csv = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
+    const rows = reportsData.map(r => [
+      r.name,
+      r.fullname || '',
+      Math.round(getScore(r.trustScore)),
+      r.anomalies || 0,
+      r.status || 'active',
+      r.date ? new Date(r.date).toLocaleDateString() : '',
+      r.actualDuration ?? r.duration ?? 0
+    ].map(csvCell).join(','));
+    const csvContent = [headers.map(csvCell).join(','), ...rows].join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = encodeURI(csv);
+    a.href = url;
     a.download = `proctoring_report_${Date.now()}.csv`;
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   };
 
   if (isLoading) {
@@ -155,36 +219,52 @@ const ReportView = () => {
   }
 
   // ── Derived stats ─────────────────────────────────────────────────────────
-  const avgTrust = reportsData.length > 0 ? Math.round(reportsData.reduce((s, r) => s + (r.trustScore || 100), 0) / reportsData.length) : 0;
-  const totalAnomalies = reportsData.reduce((s, r) => s + (r.anomalies || 0), 0);
+  const avgTrust = reportsData.length > 0
+    ? Math.round(reportsData.reduce((s, r) => s + getScore(r.trustScore), 0) / reportsData.length)
+    : 0;
+  const totalAnomalies = reportsData.reduce((s, r) => s + (Number(r.anomalies) || 0), 0);
   const completedCount = reportsData.filter(r => r.status === 'completed').length;
-  const highRisk = reportsData.filter(r => (r.trustScore || 100) < 50).length;
+  const highRisk = reportsData.filter(r => getScore(r.trustScore) < 50).length;
 
   // ── Chart data ────────────────────────────────────────────────────────────
-  const chartData = reportsData.slice(0, 8).map(r => ({
-    name: r.name?.length > 10 ? r.name.substring(0, 10) + '…' : r.name,
-    Trust: Math.round(r.trustScore || 100),
-    Flags: r.anomalies || 0
-  }));
+  const chartData = reportsData.slice(0, 8).map(r => {
+    const rawName = r.name || 'Candidate';
+    return {
+      name: rawName.length > 16 ? rawName.substring(0, 15) + '…' : rawName,
+      Trust: Math.round(getScore(r.trustScore)),
+      Flags: Number(r.anomalies) || 0
+    };
+  });
 
   const statusPie = [
-    { name: 'Completed', value: completedCount, color: '#10b981' },
-    { name: 'Active / Scheduled', value: reportsData.length - completedCount, color: '#6366f1' },
+    { name: 'Completed', value: completedCount, color: '#059669' },
+    { name: 'Active / Scheduled', value: Math.max(0, reportsData.length - completedCount), color: '#2563eb' },
   ].filter(d => d.value > 0);
 
   // ── Sort & Filter ─────────────────────────────────────────────────────────
   let processed = [...reportsData];
-  if (filterMin !== '') processed = processed.filter(r => (r.trustScore || 100) >= Number(filterMin));
+  if (filterMin !== '' && Number.isFinite(Number(filterMin))) {
+    processed = processed.filter(r => getScore(r.trustScore) >= Number(filterMin));
+  }
   processed.sort((a, b) => {
-    let va = a[sortField === 'trust' ? 'trustScore' : sortField === 'flags' ? 'anomalies' : 'date'];
-    let vb = b[sortField === 'trust' ? 'trustScore' : sortField === 'flags' ? 'anomalies' : 'date'];
-    if (sortField === 'date') { va = new Date(va || 0); vb = new Date(vb || 0); }
-    return sortDir === 'asc' ? (va > vb ? 1 : -1) : (va < vb ? 1 : -1);
+    let cmp;
+    if (sortField === 'name') {
+      cmp = String(a.name || '').localeCompare(String(b.name || ''));
+    } else if (sortField === 'trust') {
+      cmp = getScore(a.trustScore) - getScore(b.trustScore);
+    } else if (sortField === 'flags') {
+      cmp = (Number(a.anomalies) || 0) - (Number(b.anomalies) || 0);
+    } else {
+      const da = new Date(a.date || 0).getTime() || 0;
+      const db = new Date(b.date || 0).getTime() || 0;
+      cmp = da - db;
+    }
+    return sortDir === 'asc' ? cmp : -cmp;
   });
 
   const toggleSort = (field) => {
     if (sortField === field) setSortDir(d => d === 'asc' ? 'desc' : 'asc');
-    else { setSortField(field); setSortDir('desc'); }
+    else { setSortField(field); setSortDir(field === 'name' ? 'asc' : 'desc'); }
   };
 
   const SortIcon = ({ field }) => sortField === field ? (sortDir === 'asc' ? <ChevronUp style={{ width: '12px', height: '12px' }} /> : <ChevronDown style={{ width: '12px', height: '12px' }} />) : null;
@@ -198,6 +278,7 @@ const ReportView = () => {
           <p style={{ fontSize: '13px', color: 'var(--text-muted)', margin: '4px 0 0' }}>Comprehensive integrity telemetry and performance audit records</p>
         </div>
         <button
+          type="button"
           onClick={handleExportCSV}
           disabled={reportsData.length === 0}
           className="btn btn-secondary btn-sm"
@@ -221,14 +302,14 @@ const ReportView = () => {
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 10 }}>
                 <span style={{ fontSize: '12px', fontWeight: '600', color: 'var(--text-secondary)' }}>{s.label}</span>
                 <div style={{
-                  width: '32px', height: '32px', borderRadius: '8px',
+                  width: '32px', height: '32px', borderRadius: '7px',
                   background: 'var(--bg-elevated)', border: '1px solid var(--border-subtle)',
                   display: 'flex', alignItems: 'center', justifyContent: 'center', color: s.color
                 }}>
                   <Icon size={16} />
                 </div>
               </div>
-              <div style={{ fontSize: '26px', fontWeight: '800', color: s.color, fontFamily: "'JetBrains Mono', monospace", lineHeight: 1 }}>
+              <div style={{ fontSize: '26px', fontWeight: '700', color: s.color, fontFamily: "'JetBrains Mono', monospace", lineHeight: 1 }}>
                 {s.value}
               </div>
             </div>
@@ -246,18 +327,20 @@ const ReportView = () => {
           </div>
           <div style={{ height: '220px' }}>
             {reportsData.length === 0 ? (
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', color: 'var(--text-muted)', fontSize: '13px' }}>No session data yet</div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', color: 'var(--text-muted)', fontSize: '13px' }}>
+                {fetchError || 'No session data yet'}
+              </div>
             ) : (
               <ResponsiveContainer width="99%" height={220}>
                 <BarChart data={chartData} margin={{ top: 5, right: 10, left: -20, bottom: 5 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="var(--border-faint)" />
+                  <CartesianGrid strokeDasharray="3 3" stroke="var(--border-subtle)" />
                   <XAxis dataKey="name" stroke="var(--text-muted)" tick={{ fontSize: 11 }} />
                   <YAxis yAxisId="left" stroke="var(--text-muted)" tick={{ fontSize: 11 }} domain={[0, 100]} />
                   <YAxis yAxisId="right" orientation="right" stroke="var(--text-muted)" tick={{ fontSize: 11 }} />
                   <Tooltip content={<CustomTooltip />} />
                   <Legend wrapperStyle={{ fontSize: '11px' }} />
-                  <Bar yAxisId="left" dataKey="Trust" name="Trust Score (%)" fill="var(--primary)" radius={[4, 4, 0, 0]} />
-                  <Bar yAxisId="right" dataKey="Flags" name="Anomalies" fill="var(--danger)" radius={[4, 4, 0, 0]} />
+                  <Bar yAxisId="left" dataKey="Trust" name="Trust Score (%)" fill="var(--primary)" radius={[4, 4, 0, 0]} maxBarSize={56} />
+                  <Bar yAxisId="right" dataKey="Flags" name="Anomalies" fill="var(--danger)" radius={[4, 4, 0, 0]} maxBarSize={56} />
                 </BarChart>
               </ResponsiveContainer>
             )}
@@ -307,8 +390,9 @@ const ReportView = () => {
             <p style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '2px 0 0' }}>Click any candidate row to review code submissions and AI evaluations</p>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Min Score:</span>
+            <label htmlFor="report-min-score" style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Min Score:</label>
             <input
+              id="report-min-score"
               type="number"
               min="0"
               max="100"
@@ -345,7 +429,7 @@ const ReportView = () => {
             </thead>
             <tbody>
               {processed.length === 0 ? (
-                <tr><td colSpan={6} style={{ textAlign: 'center', padding: '36px', color: 'var(--text-muted)', fontSize: '13px' }}>No session records found</td></tr>
+                <tr><td colSpan={6} style={{ textAlign: 'center', padding: '36px', color: fetchError ? 'var(--danger)' : 'var(--text-muted)', fontSize: '13px' }}>{fetchError || 'No session records found'}</td></tr>
               ) : (
                 processed.map((session, idx) => {
                   let answers = [];
@@ -353,18 +437,19 @@ const ReportView = () => {
                     const parsed = session.codeSubmissions ? JSON.parse(session.codeSubmissions) : [];
                     answers = Array.isArray(parsed) ? parsed : (parsed && typeof parsed === 'object' ? Object.values(parsed) : []);
                   } catch {}
-                  const hasCode = answers.some(a => a && a.trim());
+                  const hasCode = answers.some(a => a !== null && a !== undefined && String(a).trim() !== '');
+                  const rowScore = Math.round(getScore(session.trustScore));
 
                   return (
-                    <Fragment key={idx}>
+                    <Fragment key={session.interviewId || idx}>
                       <tr onClick={() => setSelectedSession(session)} style={{ cursor: 'pointer' }}>
                         <td>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                            <div style={{ width: '30px', height: '30px', borderRadius: '8px', background: 'var(--bg-elevated)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                            <div style={{ width: '30px', height: '30px', borderRadius: '7px', background: 'var(--bg-elevated)', border: '1px solid var(--border-subtle)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                               <FileText size={14} style={{ color: 'var(--primary)' }} />
                             </div>
                             <div>
-                              <p style={{ fontSize: '13px', fontWeight: '700', color: 'var(--text-primary)', margin: 0 }}>{session.name}</p>
+                              <p style={{ fontSize: '13px', fontWeight: '600', color: 'var(--text-primary)', margin: 0 }}>{session.name || 'Candidate'}</p>
                               {session.fullname && session.fullname !== session.name && (
                                 <p style={{ fontSize: '11px', color: 'var(--text-muted)', margin: 0 }}>{session.fullname}</p>
                               )}
@@ -372,20 +457,20 @@ const ReportView = () => {
                           </div>
                         </td>
                         <td>
-                          <TrustIndicator score={Math.round(session.trustScore || 100)} />
+                          <TrustIndicator score={rowScore} />
                         </td>
                         <td>
                           <span style={{
                             fontSize: '13px',
                             fontWeight: '700',
                             fontFamily: "'JetBrains Mono', monospace",
-                            color: (session.anomalies || 0) > 0 ? 'var(--warning)' : 'var(--success)'
+                            color: (Number(session.anomalies) || 0) > 0 ? 'var(--warning)' : 'var(--success)'
                           }}>
-                            {session.anomalies || 0}
+                            {Number(session.anomalies) || 0}
                           </span>
                         </td>
                         <td>
-                          <span className={`badge ${session.status === 'completed' ? 'badge-active' : 'badge-scheduled'}`}>
+                          <span className={`badge ${session.status === 'completed' ? 'badge-active' : session.status === 'terminated' ? 'badge-terminated' : 'badge-scheduled'}`}>
                             {session.status || 'active'}
                           </span>
                         </td>
@@ -422,6 +507,12 @@ const ReportView = () => {
 
       {/* Code Inspector Modal */}
       {selectedSession && (() => {
+        let parsedSubmissions = {};
+        try {
+          const raw = selectedSession.codeSubmissions ? JSON.parse(selectedSession.codeSubmissions) : {};
+          parsedSubmissions = raw && typeof raw === 'object' ? raw : {};
+        } catch {}
+        const modalScore = Math.round(getScore(selectedSession.trustScore));
         return (
           <div className="modal-overlay" onClick={() => setSelectedSession(null)}>
             <div className="modal-panel modal-panel-lg" onClick={e => e.stopPropagation()} style={{ maxHeight: '85vh', display: 'flex', flexDirection: 'column' }}>
@@ -432,13 +523,13 @@ const ReportView = () => {
                   <div>
                     <h3 style={{ fontSize: '16px', fontWeight: '700', color: 'var(--text-primary)', margin: 0 }}>Candidate Session Review</h3>
                     <p style={{ fontSize: '12px', color: 'var(--text-muted)', margin: '2px 0 0' }}>
-                      Candidate: <strong style={{ color: 'var(--text-primary)' }}>{selectedSession.name}</strong>
-                      {' · '}Trust: <strong style={{ color: (selectedSession.trustScore || 100) >= 80 ? 'var(--success)' : 'var(--danger)' }}>{Math.round(selectedSession.trustScore || 100)}%</strong>
-                      {' · '}{selectedSession.anomalies || 0} security events
+                      Candidate: <strong style={{ color: 'var(--text-primary)' }}>{selectedSession.name || 'Candidate'}</strong>
+                      {' · '}Trust: <strong style={{ color: modalScore >= 80 ? 'var(--success)' : modalScore >= 50 ? 'var(--warning)' : 'var(--danger)' }}>{modalScore}%</strong>
+                      {' · '}{Number(selectedSession.anomalies) || 0} security events
                     </p>
                   </div>
                 </div>
-                <button onClick={() => setSelectedSession(null)} className="btn btn-ghost btn-icon btn-sm">
+                <button type="button" onClick={() => setSelectedSession(null)} className="btn btn-ghost btn-icon btn-sm" aria-label="Close session review">
                   <X size={15} />
                 </button>
               </div>
@@ -460,12 +551,13 @@ const ReportView = () => {
                   )}
                 </div>
                 <button
+                  type="button"
                   onClick={() => runAiEvaluationInModal(selectedSession)}
                   disabled={isEvaluating}
                   className="btn btn-primary btn-sm"
                 >
                   {isEvaluating ? <Loader size={12} style={{ animation: 'spin 1s linear infinite' }} /> : <Sparkles size={12} />}
-                  <span>{isEvaluating ? 'Evaluating...' : 'Run Gemini Assessment'}</span>
+                  <span>{isEvaluating ? 'Evaluating...' : 'Run AI Assessment'}</span>
                 </button>
               </div>
 
@@ -478,24 +570,21 @@ const ReportView = () => {
                   </div>
                 ) : (
                   selectedSession.questions.map((q, qIdx) => {
-                    let parsedSubmissions = {};
-                    try {
-                      parsedSubmissions = selectedSession.codeSubmissions ? JSON.parse(selectedSession.codeSubmissions) : {};
-                    } catch {}
-                    const answer = parsedSubmissions[q._id] || '';
+                    const rawAnswer = parsedSubmissions[q._id] ?? parsedSubmissions[qIdx];
+                    const answer = rawAnswer === null || rawAnswer === undefined ? '' : String(rawAnswer);
                     return (
                       <div key={q._id || qIdx} style={{ borderRadius: '8px', border: '1px solid var(--border-subtle)', overflow: 'hidden' }}>
-                        <div style={{ padding: '8px 14px', background: 'var(--bg-surface)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--border-subtle)' }}>
+                        <div style={{ padding: '8px 14px', background: 'var(--bg-subtle)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--border-subtle)' }}>
                           <span style={{ fontSize: '12px', fontWeight: '700', color: 'var(--text-primary)' }}>
                             Problem {qIdx + 1}: {q.title} <span style={{ fontSize: 11, color: 'var(--text-muted)', fontWeight: 500 }}>({q.difficulty}, {q.topic})</span>
                           </span>
-                          <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{answer?.trim() ? `${answer.trim().split('\n').length} lines` : 'No code'}</span>
+                          <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{answer.trim() ? `${answer.trim().split('\n').length} lines` : 'No code'}</span>
                         </div>
-                        {answer?.trim() ? (
+                        {answer.trim() ? (
                           <pre style={{
-                            background: '#040711', padding: '14px', margin: 0,
+                            background: '#0d1117', padding: '14px', margin: 0,
                             fontFamily: "'JetBrains Mono', monospace", fontSize: '12px',
-                            color: '#e2e8f0', overflowX: 'auto', lineHeight: 1.7, whiteSpace: 'pre-wrap'
+                            color: '#e6edf3', overflowX: 'auto', lineHeight: 1.65, whiteSpace: 'pre-wrap'
                           }}>
                             {answer}
                           </pre>
@@ -523,7 +612,7 @@ const ReportView = () => {
                               <p style={{ fontSize: '12px', color: 'var(--text-secondary)', lineHeight: '1.5', margin: 0 }}>{qEval.feedback}</p>
                               {qEval.aiDetected && (
                                 <span className="badge badge-danger" style={{ marginTop: '6px' }}>
-                                  ⚠️ AI-Generated Code Signatures Flagged
+                                  AI-Generated Code Signatures Flagged
                                 </span>
                               )}
                             </div>

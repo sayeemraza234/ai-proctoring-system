@@ -1,53 +1,83 @@
-import React, { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
-  ShieldAlert, AlertTriangle, AlertCircle, Info, X, Filter,
-  ExternalLink, ChevronRight, CheckCircle2, User, Clock
+  ShieldAlert, AlertTriangle, AlertCircle, Info, X,
+  CheckCircle2, User
 } from 'lucide-react';
+
+const classifySeverity = (severity) => {
+  const sev = String(severity || 'medium').toLowerCase();
+  if (sev === 'high' || sev === 'critical') return 'critical';
+  if (sev === 'medium' || sev === 'warning') return 'warning';
+  return 'info';
+};
 
 export default function IncidentDrawer({
   isOpen = true,
   onClose,
   incidents = [],
   onSelectIncident,
-  selectedCandidateId = null,
   allCandidates = []
 }) {
   const [severityFilter, setSeverityFilter] = useState('all'); // 'all' | 'critical' | 'warning' | 'info'
   const [candidateFilter, setCandidateFilter] = useState('all');
 
+  useEffect(() => {
+    if (!isOpen || !onClose) return;
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
+  const safeIncidents = Array.isArray(incidents) ? incidents : [];
+  const selectedCandidateObj = candidateFilter !== 'all'
+    ? allCandidates.find(c => String(c.interview_id || c.candidate_id || c.id) === String(candidateFilter))
+    : null;
+
   // Filter incidents
-  const filteredIncidents = incidents.filter(inc => {
-    // Severity matching
-    const sev = (inc.severity || 'medium').toLowerCase();
-    const isCritical = sev === 'high' || sev === 'critical';
-    const isWarning = sev === 'medium' || sev === 'warning';
-    const isInfo = sev === 'low' || sev === 'info';
+  const filteredIncidents = safeIncidents.filter(inc => {
+    if (!inc) return false;
+    const sevGroup = classifySeverity(inc.severity);
 
-    if (severityFilter === 'critical' && !isCritical) return false;
-    if (severityFilter === 'warning' && !isWarning) return false;
-    if (severityFilter === 'info' && !isInfo) return false;
+    if (severityFilter !== 'all' && sevGroup !== severityFilter) return false;
 
-    // Candidate matching
-    if (candidateFilter !== 'all' && inc.candidateId !== candidateFilter && inc.roomId !== candidateFilter) {
-      return false;
+    // Candidate matching handles both /api/incidents (candidateId=interviewId) and live alerts (candidateId=userId)
+    if (candidateFilter !== 'all') {
+      const incRoom = String(inc.roomId || inc.interviewId || '');
+      const incCand = String(inc.candidateId || '');
+      if (selectedCandidateObj) {
+        const interviewKey = selectedCandidateObj.interview_id ? String(selectedCandidateObj.interview_id) : '';
+        const candidateKey = selectedCandidateObj.candidate_id ? String(selectedCandidateObj.candidate_id) : '';
+        const matchesInterview = interviewKey && (incRoom === interviewKey || incCand === interviewKey);
+        const matchesCandidate = candidateKey && incCand === candidateKey;
+        if (!matchesInterview && !matchesCandidate) return false;
+      } else if (incCand !== String(candidateFilter) && incRoom !== String(candidateFilter)) {
+        return false;
+      }
     }
 
     return true;
   });
 
-  const criticalCount = incidents.filter(i => (i.severity || '').toLowerCase() === 'high' || (i.severity || '').toLowerCase() === 'critical').length;
-  const warningCount = incidents.filter(i => (i.severity || '').toLowerCase() === 'medium' || (i.severity || '').toLowerCase() === 'warning').length;
+  const criticalCount = safeIncidents.filter(i => i && classifySeverity(i.severity) === 'critical').length;
+  const warningCount = safeIncidents.filter(i => i && classifySeverity(i.severity) === 'warning').length;
+  const infoCount = Math.max(0, safeIncidents.length - criticalCount - warningCount);
 
   const formatTime = (ts) => {
     if (!ts) return 'Just now';
-    const d = new Date(ts);
-    return isNaN(d.getTime()) ? 'Just now' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const d = ts instanceof Date ? ts : new Date(ts);
+    return Number.isNaN(d.getTime())
+      ? 'Just now'
+      : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   };
 
   const formatEventTitle = (raw) => {
-    if (!raw) return 'Telemetry Event';
+    if (!raw) return 'Activity Event';
     const rawClean = String(raw).trim();
     const map = {
       window_switch_attempt: 'Window Switch Attempt',
@@ -61,11 +91,19 @@ export default function IncidentDrawer({
       multiple_faces: 'Multiple Faces in Frame',
       multi_face: 'Multiple Faces in Frame',
       speech_detected: 'Voice / Speech Detected',
-      audio_detected: 'Acoustic Anomaly Flagged',
-      suspicious_audio: 'Whisper / Speech Pattern',
+      audio_detected: 'Background Audio Flagged',
+      suspicious_audio: 'Background Speech Detected',
       secondary_device: 'Unauthorized Secondary Device',
-      phone_detected: 'Smartphone Detected in Frame',
-      gaze_away: 'Prolonged Gaze Diversion',
+      phone_detected: 'Phone Detected in Frame',
+      suspicious_material: 'Unauthorized Object Flagged',
+      gaze_away: 'Prolonged Gaze Shift',
+      off_screen_gaze: 'Off-Screen Gaze Shift',
+      abnormal_movement: 'Unusual Movement Detected',
+      camera_obstructed: 'Camera Obstructed',
+      copy_attempt: 'Clipboard Copy Blocked',
+      paste_detected: 'Clipboard Paste Blocked',
+      proctor_warning: 'Warning Sent',
+      manual_flag: 'Flagged by Interviewer',
       screen_share_lost: 'Screen Share Lost',
       device_disconnected: 'Device Disconnected'
     };
@@ -92,25 +130,27 @@ export default function IncidentDrawer({
             width: 26,
             height: 26,
             borderRadius: 6,
-            background: 'rgba(239, 68, 68, 0.12)',
-            color: '#ef4444',
+            background: 'var(--danger-bg)',
+            color: 'var(--danger)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            border: '1px solid rgba(239, 68, 68, 0.25)'
+            border: '1px solid var(--danger-border)'
           }}>
             <ShieldAlert size={14} />
           </div>
           <div>
             <h3 style={{ fontSize: 13, fontWeight: 700, margin: 0, color: 'var(--text-primary)' }}>Live Audit Feed</h3>
-            <p style={{ fontSize: 10, color: 'var(--text-muted)', margin: 0 }}>Real-time telemetry stream</p>
+            <p style={{ fontSize: 10, color: 'var(--text-muted)', margin: 0 }}>Real-time session activity</p>
           </div>
         </div>
 
         <button
+          type="button"
           onClick={onClose}
           className="btn btn-ghost btn-icon btn-sm"
-          title="Collapse Audit Feed"
+          title="Collapse Audit Feed (Esc)"
+          aria-label="Collapse Audit Feed"
         >
           <X size={14} />
         </button>
@@ -120,15 +160,17 @@ export default function IncidentDrawer({
       <div style={{ padding: '8px 12px', borderBottom: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: 6 }}>
         <div style={{ display: 'flex', gap: 4, background: 'var(--bg-elevated)', padding: 2, borderRadius: 8, border: '1px solid var(--border-subtle)' }}>
           {[
-            { id: 'all', label: 'All', count: incidents.length },
+            { id: 'all', label: 'All', count: safeIncidents.length },
             { id: 'critical', label: 'Critical', count: criticalCount, color: 'var(--danger)' },
             { id: 'warning', label: 'Warning', count: warningCount, color: 'var(--warning)' },
-            { id: 'info', label: 'Info', count: incidents.length - criticalCount - warningCount }
+            { id: 'info', label: 'Info', count: infoCount }
           ].map(tab => (
             <button
               key={tab.id}
+              type="button"
               onClick={() => setSeverityFilter(tab.id)}
               className="btn btn-ghost btn-sm"
+              aria-pressed={severityFilter === tab.id}
               style={{
                 flex: 1,
                 fontSize: 10,
@@ -146,7 +188,7 @@ export default function IncidentDrawer({
             >
               <span>{tab.label}</span>
               {tab.count > 0 && (
-                <span style={{ fontSize: 9, opacity: 0.8, fontFamily: 'JetBrains Mono' }}>
+                <span style={{ fontSize: 9, opacity: 0.8, fontFamily: "'JetBrains Mono', monospace" }}>
                   ({tab.count})
                 </span>
               )}
@@ -160,14 +202,18 @@ export default function IncidentDrawer({
             value={candidateFilter}
             onChange={e => setCandidateFilter(e.target.value)}
             className="toolbar-select"
+            aria-label="Filter incidents by candidate"
             style={{ width: '100%', height: 32, fontSize: 11, padding: '0 24px 0 8px' }}
           >
             <option value="all">All Active Candidates</option>
-            {allCandidates.map(c => (
-              <option key={c.interview_id || c.candidate_id} value={c.interview_id || c.candidate_id}>
-                {c.candidate_name || c.fullname} ({c.job_role || 'Candidate'})
-              </option>
-            ))}
+            {allCandidates.map(c => {
+              const optionValue = String(c.interview_id || c.candidate_id || c.id || '');
+              return (
+                <option key={optionValue} value={optionValue}>
+                  {c.candidate_name || c.fullname || 'Candidate'} ({c.job_role || 'Candidate'})
+                </option>
+              );
+            })}
           </select>
         )}
       </div>
@@ -176,15 +222,15 @@ export default function IncidentDrawer({
       <div style={{ flex: 1, overflowY: 'auto', padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
         {filteredIncidents.length === 0 ? (
           <div style={{ textAlign: 'center', padding: '40px 14px', color: 'var(--text-muted)' }}>
-            <CheckCircle2 size={32} style={{ color: 'var(--success)', opacity: 0.6, margin: '0 auto 8px' }} />
-            <p style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)', margin: 0 }}>Clean Telemetry Stream</p>
-            <p style={{ fontSize: 11, color: 'var(--text-muted)', margin: '4px 0 0' }}>No violations matching current filter criteria.</p>
+            <CheckCircle2 size={32} style={{ color: 'var(--success)', opacity: 0.7, margin: '0 auto 8px' }} />
+            <p style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)', margin: 0 }}>No Activity Recorded</p>
+            <p style={{ fontSize: 11, color: 'var(--text-muted)', margin: '4px 0 0' }}>No events match the selected filters.</p>
           </div>
         ) : (
           filteredIncidents.map((item, idx) => {
-            const sev = (item.severity || 'medium').toLowerCase();
-            const isCritical = sev === 'high' || sev === 'critical';
-            const isWarning = sev === 'medium' || sev === 'warning';
+            const sevGroup = classifySeverity(item.severity);
+            const isCritical = sevGroup === 'critical';
+            const isWarning = sevGroup === 'warning';
 
             const severityClass = isCritical
               ? 'severity-critical'
@@ -195,13 +241,23 @@ export default function IncidentDrawer({
             const Icon = isCritical ? AlertTriangle : isWarning ? AlertCircle : Info;
             const iconColor = isCritical ? 'var(--danger)' : isWarning ? 'var(--warning)' : 'var(--info)';
             const badgeLabel = isCritical ? 'Critical' : isWarning ? 'Warning' : 'Notice';
+            const badgeBg = isCritical ? 'var(--danger-bg)' : isWarning ? 'var(--warning-bg)' : 'var(--info-bg)';
+            const badgeBorder = isCritical ? 'var(--danger-border)' : isWarning ? 'var(--warning-border)' : 'var(--info-border)';
 
             return (
               <div
-                key={item.id || idx}
+                key={item.id || item.logId || `${idx}-${item.timestamp || ''}-${item.event || ''}`}
                 className={`incident-timeline-item ${severityClass}`}
+                role={onSelectIncident ? 'button' : undefined}
+                tabIndex={onSelectIncident ? 0 : undefined}
                 onClick={() => onSelectIncident && onSelectIncident(item)}
-                title="Click to focus on candidate card"
+                onKeyDown={(e) => {
+                  if (onSelectIncident && (e.key === 'Enter' || e.key === ' ')) {
+                    e.preventDefault();
+                    onSelectIncident(item);
+                  }
+                }}
+                title="Focus on this candidate"
               >
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
@@ -218,15 +274,15 @@ export default function IncidentDrawer({
                         textTransform: 'uppercase',
                         letterSpacing: '0.04em',
                         flexShrink: 0,
-                        background: isCritical ? 'rgba(239, 68, 68, 0.15)' : isWarning ? 'rgba(245, 158, 11, 0.15)' : 'rgba(99, 102, 241, 0.15)',
-                        color: isCritical ? '#ef4444' : isWarning ? '#f59e0b' : 'var(--primary)',
-                        border: `1px solid ${isCritical ? 'rgba(239, 68, 68, 0.3)' : isWarning ? 'rgba(245, 158, 11, 0.3)' : 'rgba(99, 102, 241, 0.3)'}`
+                        background: badgeBg,
+                        color: iconColor,
+                        border: `1px solid ${badgeBorder}`
                       }}
                     >
                       {badgeLabel}
                     </span>
                   </div>
-                  <span style={{ fontSize: 10, color: 'var(--text-muted)', fontFamily: 'JetBrains Mono', flexShrink: 0 }}>
+                  <span style={{ fontSize: 10, color: 'var(--text-muted)', fontFamily: "'JetBrains Mono', monospace", flexShrink: 0 }}>
                     {formatTime(item.timestamp)}
                   </span>
                 </div>

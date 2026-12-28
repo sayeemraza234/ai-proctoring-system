@@ -1,11 +1,13 @@
-const { app, BrowserWindow, globalShortcut, ipcMain, Menu, shell } = require('electron');
+const { app, BrowserWindow, globalShortcut, ipcMain, Menu } = require('electron');
 const path = require('path');
 const { spawn } = require('child_process');
 
-let mainWindow;
-let aiProcess;
+let mainWindow = null;
+let aiProcess = null;
+let blurInterval = null;
 let isKioskMode = false;
 let examActive = false;
+let isQuitting = false;
 
 // ─── Custom OS Protocol Registration & Utilities ──────────────────────────────
 if (process.defaultApp) {
@@ -16,67 +18,153 @@ if (process.defaultApp) {
     app.setAsDefaultProtocolClient('proctorai');
 }
 
-let allowedHost = 'localhost:5000';
-
-function getProtocolUrl(argv) {
-    const url = argv.find(arg => arg.startsWith('proctorai://'));
-    return url;
+function sendToWindow(channel, payload) {
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send(channel, payload);
+    }
 }
 
-function getWebUrlFromProtocol(protocolUrl) {
-    if (!protocolUrl) return 'http://localhost:5180/';
+function clearBlurInterval() {
+    if (blurInterval) {
+        clearInterval(blurInterval);
+        blurInterval = null;
+    }
+}
+
+function isTrustedOrigin(rawUrl, allowEmpty = false) {
+    if (!rawUrl || rawUrl === 'null') return allowEmpty;
+    if (/[\u0000-\u001f\u007f]/.test(String(rawUrl))) return false;
     try {
-        const urlObj = new URL(protocolUrl);
-        const searchParams = new URLSearchParams(urlObj.search);
-        const hostParam = searchParams.get('host');
-        let baseHost = 'http://localhost:5180';
-        if (hostParam) {
-            baseHost = hostParam;
-            try {
-                const hostUrl = new URL(hostParam);
-                allowedHost = hostUrl.host;
-            } catch (err) {
-                console.error('[PROTOCOL] Failed to parse hostParam:', hostParam);
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol === 'file:') return true;
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            const host = parsed.hostname.toLowerCase();
+            const isLocal = host === 'localhost' || host === '127.0.0.1';
+            if (isLocal && (parsed.port === '5000' || parsed.port === '5180' || parsed.port === '5173')) {
+                return true;
             }
         }
-        searchParams.delete('host');
-        searchParams.set('autostart', 'true');
-        const targetUrl = `${baseHost}/?${searchParams.toString()}`;
-        console.log(`[PROTOCOL] Generated URL: ${targetUrl}, allowedHost: ${allowedHost}`);
-        return targetUrl;
-    } catch (e) {
-        console.error('[PROTOCOL] Failed to parse protocol URL:', e);
-        return 'http://localhost:5180/?autostart=true';
+    } catch {
+        return false;
     }
+    return false;
+}
+
+function isTrustedIpcSender(event) {
+    if (!event || !event.senderFrame) return false;
+    return isTrustedOrigin(event.senderFrame.url || '', false);
+}
+
+function sanitizeSessionValue(raw, pattern, maxLen = 80) {
+    if (typeof raw !== 'string') return null;
+    if (/[\u0000-\u001f\u007f]/.test(raw)) return null;
+    const cleaned = raw.replace(/"/g, '').trim();
+    if (!cleaned || cleaned.length > maxLen) return null;
+    return pattern.test(cleaned) ? cleaned : null;
+}
+
+function sanitizeRole(raw) {
+    const val = typeof raw === 'string' ? raw.replace(/"/g, '').trim().toLowerCase() : '';
+    return val === 'interviewer' ? 'interviewer' : 'candidate';
 }
 
 function getCommandLineSession(argv = []) {
     let username = null;
     let interviewId = null;
     let role = 'candidate';
+    const userPattern = /^[a-zA-Z0-9._@ -]+$/;
+    const idPattern = /^[a-zA-Z0-9_-]+$/;
+
     argv.forEach(arg => {
+        if (typeof arg !== 'string') return;
+        if (/[\u0000-\u001f\u007f]/.test(arg)) return;
         if (arg.startsWith('--user=')) {
-            username = arg.replace('--user=', '').replace(/"/g, '').trim();
+            const val = sanitizeSessionValue(arg.slice('--user='.length), userPattern, 80);
+            if (val) username = val;
         }
         if (arg.startsWith('--role=')) {
-            role = arg.replace('--role=', '').replace(/"/g, '').trim();
+            role = sanitizeRole(arg.slice('--role='.length));
         }
         if (arg.startsWith('--interview=')) {
-            interviewId = arg.replace('--interview=', '').replace(/"/g, '').trim();
+            const val = sanitizeSessionValue(arg.slice('--interview='.length), idPattern, 64);
+            if (val) interviewId = val;
         }
         if (arg.startsWith('proctorai://')) {
             try {
                 const u = new URL(arg);
-                username = u.searchParams.get('username') || u.searchParams.get('user');
-                role = u.searchParams.get('role') || 'candidate';
-                interviewId = u.searchParams.get('interviewId') || u.searchParams.get('interview');
+                if (u.protocol !== 'proctorai:') return;
+                const parsedUser = sanitizeSessionValue(
+                    u.searchParams.get('username') || u.searchParams.get('user'),
+                    userPattern,
+                    80
+                );
+                const parsedRole = u.searchParams.get('role');
+                const parsedInterview = sanitizeSessionValue(
+                    u.searchParams.get('interviewId') || u.searchParams.get('interview'),
+                    idPattern,
+                    64
+                );
+                if (parsedUser) username = parsedUser;
+                if (parsedRole) role = sanitizeRole(parsedRole);
+                if (parsedInterview) interviewId = parsedInterview;
             } catch {}
         }
     });
     return { username, role, interviewId };
 }
 
-ipcMain.handle('get-session-args', () => {
+function stopAiEngine(force = false) {
+    const proc = aiProcess;
+    aiProcess = null;
+    if (!proc) return;
+
+    try {
+        if (proc.stdin && !proc.stdin.destroyed && proc.stdin.writable) {
+            proc.stdin.write('quit\n');
+            proc.stdin.end();
+        }
+    } catch {}
+
+    const killTree = () => {
+        if (!proc.pid) return;
+        try {
+            if (process.platform === 'win32') {
+                const killer = spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], {
+                    stdio: 'ignore',
+                    windowsHide: true
+                });
+                killer.on('error', () => {
+                    try { proc.kill(); } catch {}
+                });
+            } else {
+                try { proc.kill('SIGKILL'); } catch {}
+            }
+        } catch {}
+    };
+
+    if (force) {
+        killTree();
+        return;
+    }
+
+    try {
+        proc.kill('SIGTERM');
+    } catch {}
+
+    const timer = setTimeout(() => {
+        if (proc.exitCode === null && !proc.killed) {
+            killTree();
+        } else if (process.platform === 'win32' && proc.exitCode === null) {
+            killTree();
+        }
+    }, 1200);
+    if (typeof timer.unref === 'function') timer.unref();
+}
+
+ipcMain.handle('get-session-args', (event) => {
+    if (!isTrustedIpcSender(event)) {
+        return { username: null, role: 'candidate', interviewId: null };
+    }
     return getCommandLineSession(process.argv);
 });
 
@@ -86,14 +174,14 @@ if (!gotTheLock) {
     console.log('[SYSTEM] Another instance is running. Quitting.');
     app.quit();
 } else {
-    app.on('second-instance', (event, commandLine) => {
-        if (mainWindow) {
+    app.on('second-instance', (_event, commandLine) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
             if (mainWindow.isMinimized()) mainWindow.restore();
             mainWindow.focus();
-            
+
             const session = getCommandLineSession(commandLine);
             if (session.username) {
-                mainWindow.webContents.send('cli-session-received', session);
+                sendToWindow('cli-session-received', session);
             }
         }
     });
@@ -116,27 +204,37 @@ function createWindow() {
             preload: path.join(__dirname, 'preload.js'),
             contextIsolation: true,
             nodeIntegration: false,
-            webSecurity: false,
+            sandbox: true,
+            webSecurity: true,
+            allowRunningInsecureContent: false,
+            experimentalFeatures: false,
+            navigateOnDragDrop: false,
             devTools: process.env.NODE_ENV !== 'production'
         },
         title: isCandidate ? 'ProctorAI — Secure Candidate Exam Terminal' : 'ProctorAI — Interviewer Command Center',
-        backgroundColor: '#050d1a',
+        backgroundColor: '#0f1115',
     });
 
     // Remove default application menu
     Menu.setApplicationMenu(null);
 
-    // Auto-approve webcam / media permissions inside Electron
-    mainWindow.webContents.session.setPermissionCheckHandler((webContents, permission) => {
-        if (permission === 'media') return true;
+    // Approve webcam/mic media permissions only for trusted app origins
+    mainWindow.webContents.session.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
+        if (permission === 'media') {
+            const origin = requestingOrigin || (webContents ? webContents.getURL() : '');
+            return isTrustedOrigin(origin, Boolean(webContents && webContents.getURL().startsWith('file://')));
+        }
         return false;
     });
-    mainWindow.webContents.session.setPermissionRequestHandler((webContents, permission, callback) => {
-        if (permission === 'media') return callback(true);
+    mainWindow.webContents.session.setPermissionRequestHandler((webContents, permission, callback, details) => {
+        if (permission === 'media') {
+            const origin = (details && details.requestingUrl) || (webContents ? webContents.getURL() : '');
+            return callback(isTrustedOrigin(origin, Boolean(webContents && webContents.getURL().startsWith('file://'))));
+        }
         return callback(false);
     });
 
-        // Candidate starts in standard maximized window WITHOUT kiosk lockdown.
+    // Candidate starts in standard maximized window WITHOUT kiosk lockdown.
     // Kiosk lockdown and security shortcuts engage ONLY when candidate starts the actual exam.
     examActive = false;
     isKioskMode = false;
@@ -145,7 +243,7 @@ function createWindow() {
 
     // Automatically close DevTools if opened during exam mode
     mainWindow.webContents.on('devtools-opened', () => {
-        if (examActive) {
+        if (examActive && mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.closeDevTools();
         }
     });
@@ -154,10 +252,11 @@ function createWindow() {
     if (initialSession.role === 'interviewer') {
         const targetUrl = `http://localhost:5180/?role=interviewer&user=${encodeURIComponent(initialSession.username || '')}&electron=true`;
         mainWindow.loadURL(targetUrl).catch(() => {
-            // Fallback to local files if dev server is unreachable
-            mainWindow.loadFile(path.join(__dirname, 'src', 'index.html'));
+            if (mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.loadFile(path.join(__dirname, 'src', 'index.html'));
+            }
         });
-        console.log('[BOOT] Loading Interviewer Command Center for:', initialSession.username);
+        console.log('[BOOT] Loading Interviewer Command Center.');
     } else {
         const examPage = path.join(__dirname, 'src', 'index.html');
         const queryParams = { role: 'candidate' };
@@ -167,25 +266,27 @@ function createWindow() {
         mainWindow.loadFile(examPage, { query: queryParams }).catch(err => {
             console.error('Failed to load exam page:', err.message);
         });
-        console.log('[BOOT] Loading secure exam terminal for candidate:', initialSession);
+        console.log('[BOOT] Loading secure exam terminal.');
     }
 
-    // Handle window blur — block alt-tab aggressively during exam
-    let blurInterval = null;
+    // Handle window blur — pull focus back during active exam
     mainWindow.on('blur', () => {
-        if (examActive && mainWindow) {
-            // Keep window on top and steal focus repeatedly
+        if (examActive && !isQuitting && mainWindow && !mainWindow.isDestroyed()) {
+            clearBlurInterval();
             blurInterval = setInterval(() => {
-                if (mainWindow && !mainWindow.isFocused()) {
+                if (!examActive || isQuitting || !mainWindow || mainWindow.isDestroyed()) {
+                    clearBlurInterval();
+                    return;
+                }
+                if (!mainWindow.isFocused()) {
                     mainWindow.focus();
                     mainWindow.setAlwaysOnTop(true, 'screen-saver');
-                } else if (blurInterval) {
-                    clearInterval(blurInterval);
-                    blurInterval = null;
+                } else {
+                    clearBlurInterval();
                 }
-            }, 50);
+            }, 100);
 
-            mainWindow.webContents.send('ai-log', {
+            sendToWindow('ai-log', {
                 event: 'window_switch_attempt',
                 severity: 'high',
                 confidence: 1.0
@@ -194,15 +295,12 @@ function createWindow() {
     });
 
     mainWindow.on('focus', () => {
-        if (blurInterval) {
-            clearInterval(blurInterval);
-            blurInterval = null;
-        }
+        clearBlurInterval();
     });
 
     // Prevent minimizing during exam
     mainWindow.on('minimize', (event) => {
-        if (examActive) {
+        if (examActive && !isQuitting && mainWindow && !mainWindow.isDestroyed()) {
             event.preventDefault();
             mainWindow.restore();
             mainWindow.focus();
@@ -214,95 +312,107 @@ function createWindow() {
         return { action: 'deny' };
     });
 
-    // Block navigation away from app during exam
+    // Block unexpected navigations (strictly parsed origin check)
     mainWindow.webContents.on('will-navigate', (event, url) => {
-        const allowed = url.startsWith('file://') ||
-                        url.includes('localhost:5000') ||
-                        url.includes('127.0.0.1:5000');
-        if (examActive && !allowed) {
+        if (!isTrustedOrigin(url)) {
             event.preventDefault();
-            mainWindow.webContents.send('ai-log', {
-                event: 'window_switch_attempt',
-                severity: 'high',
-                confidence: 1.0
-            });
+            if (examActive) {
+                sendToWindow('ai-log', {
+                    event: 'window_switch_attempt',
+                    severity: 'high',
+                    confidence: 1.0
+                });
+            }
         }
     });
 
     mainWindow.on('close', (event) => {
         // Block closing during ACTIVE exam only
-        if (examActive) {
+        if (examActive && !isQuitting) {
             event.preventDefault();
-            mainWindow.webContents.send('ai-log', {
+            sendToWindow('ai-log', {
                 event: 'window_switch_attempt',
                 severity: 'high',
                 confidence: 1.0
             });
         } else {
-            // Exam not active - allow clean close
+            clearBlurInterval();
             unregisterExamShortcuts();
-            if (aiProcess) {
-                try { if (typeof aiProcess.kill === 'function') aiProcess.kill(); } catch (e) {}
-                aiProcess = null;
-            }
+            stopAiEngine(true);
         }
     });
 
     mainWindow.on('closed', () => {
+        clearBlurInterval();
         mainWindow = null;
     });
 }
 
 function registerExamShortcuts() {
-    // Block ALL escape routes during exam
+    // Release any previous registrations cleanly
+    globalShortcut.unregisterAll();
+
+    // Block escape/switching/clipboard routes during exam.
+    // Note: Ctrl+A and Ctrl+Z remain available inside the exam editor inputs.
     const blockedShortcuts = [
-        'Alt+F4',
-        'CommandOrControl+W',
-        'CommandOrControl+Q',
-        'CommandOrControl+R',
-        'CommandOrControl+Shift+R',
-        'CommandOrControl+C',
-        'CommandOrControl+V',
-        'CommandOrControl+A',
-        'CommandOrControl+X',
-        'CommandOrControl+Z',
-        'CommandOrControl+Tab',
-        'CommandOrControl+Shift+Tab',
-        'Alt+Tab',
-        'Super+Tab',
-        'Escape',
-        'F5',
-        'F11',
-        'F12',
-        'CommandOrControl+Shift+I',    // DevTools
-        'CommandOrControl+Shift+J',    // DevTools
-        'CommandOrControl+F',          // Find
-        'CommandOrControl+G',          // FindNext
+        { key: 'Alt+F4', event: 'window_switch_attempt', severity: 'high' },
+        { key: 'CommandOrControl+W', event: 'window_switch_attempt', severity: 'high' },
+        { key: 'CommandOrControl+Q', event: 'window_switch_attempt', severity: 'high' },
+        { key: 'CommandOrControl+R', event: 'keyboard_shortcut_attempt', severity: 'medium' },
+        { key: 'CommandOrControl+Shift+R', event: 'keyboard_shortcut_attempt', severity: 'medium' },
+        { key: 'CommandOrControl+C', event: 'keyboard_shortcut_attempt', severity: 'high' },
+        { key: 'CommandOrControl+V', event: 'keyboard_shortcut_attempt', severity: 'high' },
+        { key: 'CommandOrControl+X', event: 'keyboard_shortcut_attempt', severity: 'high' },
+        { key: 'CommandOrControl+Tab', event: 'window_switch_attempt', severity: 'high' },
+        { key: 'CommandOrControl+Shift+Tab', event: 'window_switch_attempt', severity: 'high' },
+        { key: 'Alt+Tab', event: 'window_switch_attempt', severity: 'high' },
+        { key: 'Super+Tab', event: 'window_switch_attempt', severity: 'high' },
+        { key: 'Escape', event: 'keyboard_shortcut_attempt', severity: 'medium' },
+        { key: 'F5', event: 'keyboard_shortcut_attempt', severity: 'medium' },
+        { key: 'F11', event: 'keyboard_shortcut_attempt', severity: 'medium' },
+        { key: 'F12', event: 'keyboard_shortcut_attempt', severity: 'high' },
+        { key: 'CommandOrControl+Shift+I', event: 'keyboard_shortcut_attempt', severity: 'high' },
+        { key: 'CommandOrControl+Shift+J', event: 'keyboard_shortcut_attempt', severity: 'high' },
+        { key: 'CommandOrControl+F', event: 'keyboard_shortcut_attempt', severity: 'low' },
+        { key: 'CommandOrControl+G', event: 'keyboard_shortcut_attempt', severity: 'low' },
     ];
 
-    blockedShortcuts.forEach(shortcut => {
+    blockedShortcuts.forEach(({ key, event, severity }) => {
         try {
-            globalShortcut.register(shortcut, () => {
-                console.log(`[SECURITY] Blocked shortcut: ${shortcut}`);
-                if (mainWindow) {
-                    mainWindow.webContents.send('ai-log', {
-                        event: 'window_switch_attempt',
-                        severity: shortcut.includes('Alt') || shortcut.includes('F4') ? 'high' : 'medium',
-                        confidence: 1.0
-                    });
-                }
+            globalShortcut.register(key, () => {
+                console.log(`[SECURITY] Blocked shortcut: ${key}`);
+                sendToWindow('ai-log', {
+                    event,
+                    severity,
+                    confidence: 1.0,
+                    text: `Blocked keyboard shortcut (${key})`
+                });
             });
-        } catch (e) {
-            // Some shortcuts may not be registerable on all platforms
-            console.warn(`Could not register shortcut: ${shortcut}`);
+        } catch {
+            console.warn(`Could not register shortcut: ${key}`);
         }
     });
-    console.log('✅ Exam security shortcuts registered.');
+    console.log('[SECURITY] Exam security shortcuts registered.');
 }
 
 function unregisterExamShortcuts() {
     globalShortcut.unregisterAll();
-    console.log('Exam shortcuts unregistered.');
+    console.log('[SECURITY] Exam shortcuts unregistered.');
+}
+
+function releaseKioskLocks() {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        try {
+            mainWindow.setKiosk(false);
+            mainWindow.setFullScreen(false);
+            mainWindow.setAlwaysOnTop(false);
+            mainWindow.setResizable(true);
+            mainWindow.setMovable(true);
+            mainWindow.setMinimizable(true);
+            mainWindow.setMaximizable(true);
+            mainWindow.setClosable(true);
+        } catch {}
+    }
 }
 
 app.whenReady().then(() => {
@@ -313,11 +423,10 @@ app.whenReady().then(() => {
 });
 
 app.on('will-quit', () => {
+    isQuitting = true;
+    clearBlurInterval();
     unregisterExamShortcuts();
-    if (aiProcess) {
-        aiProcess.kill();
-        aiProcess = null;
-    }
+    stopAiEngine(true);
 });
 
 app.on('window-all-closed', () => {
@@ -325,11 +434,13 @@ app.on('window-all-closed', () => {
 });
 
 // ─── IPC: Start AI Engine (called when candidate starts exam) ────────────
-ipcMain.on('start-ai-engine', () => {
+ipcMain.on('start-ai-engine', (event) => {
+    if (!isTrustedIpcSender(event)) return;
+    const wasAlreadyActive = examActive && isKioskMode;
     examActive = true;
     isKioskMode = true;
 
-    if (mainWindow) {
+    if (!wasAlreadyActive && mainWindow && !mainWindow.isDestroyed()) {
         // Hide, apply kiosk/fullscreen properties, and show to force Windows OS-level style update
         mainWindow.hide();
         mainWindow.setFullScreen(true);
@@ -342,127 +453,151 @@ ipcMain.on('start-ai-engine', () => {
         mainWindow.setClosable(false);
         mainWindow.show();
         mainWindow.focus();
-        console.log('🔒 Kiosk mode activated and refreshed. Exam in progress.');
+        console.log('[KIOSK] Kiosk mode activated. Exam in progress.');
     }
 
-    // Register all security shortcuts
-    registerExamShortcuts();
+    if (!wasAlreadyActive) {
+        registerExamShortcuts();
+    }
 
     // Start AI engine
     if (aiProcess) {
-        console.log('AI Engine already running.');
+        console.log('[AI Engine] Already running.');
         return;
     }
 
     const scriptPath = path.join(__dirname, 'ai-engine', 'proctor.py');
-    // Try multiple Python executable names (python3 → python → py)
-    const pythonCandidates = ['python3', 'python', 'py'];
+    const pythonCandidates = process.platform === 'win32'
+        ? ['python', 'py', 'python3']
+        : ['python3', 'python'];
 
     function trySpawnPython(candidates) {
+        if (!examActive || isQuitting) return;
+
         if (candidates.length === 0) {
-            console.error('AI proctoring unavailable: Python and MediaPipe are required.');
-            if (mainWindow) {
-                mainWindow.webContents.send('ai-log', {
-                    event: 'dependency_error',
-                    severity: 'high',
-                    confidence: 1.0,
-                    details: 'Real AI proctoring could not start. Install Python and the AI engine dependencies before beginning.'
-                });
-            }
+            console.error('[AI Engine] Unavailable: Python and MediaPipe are required.');
+            sendToWindow('ai-log', {
+                event: 'dependency_error',
+                severity: 'low',
+                confidence: 1.0,
+                details: 'Standard monitoring mode is active for this session.'
+            });
             return;
         }
 
         const executable = candidates[0];
         const remaining = candidates.slice(1);
-        const spawnArgs = [scriptPath];
+        const spawnArgs = executable === 'py' ? ['-3', '-u', scriptPath] : ['-u', scriptPath];
 
-        const proc = spawn(executable, spawnArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
+        let proc;
+        let fellBack = false;
+        let stdoutBuffer = '';
+
+        function fallback(reason) {
+            if (fellBack) return;
+            fellBack = true;
+            if (aiProcess === proc) aiProcess = null;
+            console.log(`[AI Engine] "${executable}" unavailable (${reason}). Trying next candidate.`);
+            if (proc) {
+                proc.on('error', () => {});
+                try { proc.kill(); } catch {}
+            }
+            trySpawnPython(remaining);
+        }
+
+        try {
+            proc = spawn(executable, spawnArgs, {
+                stdio: ['pipe', 'pipe', 'pipe'],
+                windowsHide: true
+            });
+        } catch (err) {
+            fallback(err.message);
+            return;
+        }
+
+        aiProcess = proc;
 
         proc.on('error', (err) => {
-            // This executable not found — try next one
-            console.log(`[AI Engine] "${executable}" not available: ${err.message}`);
-            trySpawnPython(remaining);
+            fallback(err.message);
         });
 
         proc.stdout.on('data', (data) => {
-            const lines = data.toString().split('\n');
-            lines.forEach(line => {
-                line = line.trim();
-                if (line) {
-                    try {
-                        const parsed = JSON.parse(line);
-                        if (mainWindow) mainWindow.webContents.send('ai-log', parsed);
-                    } catch (e) {
-                        console.log('AI output:', line);
+            stdoutBuffer += data.toString('utf8');
+            const lines = stdoutBuffer.split(/\r?\n/);
+            stdoutBuffer = lines.pop() || '';
+            for (const rawLine of lines) {
+                const line = rawLine.trim();
+                if (!line) continue;
+                try {
+                    const parsed = JSON.parse(line);
+                    if (parsed && typeof parsed === 'object') {
+                        sendToWindow('ai-log', parsed);
                     }
+                } catch {
+                    console.log('[AI Engine] stdout:', line);
                 }
-            });
+            }
         });
 
         proc.stderr.on('data', (data) => {
-            const errMsg = data.toString().trim();
+            const errMsg = data.toString('utf8').trim();
             if (!errMsg) return;
 
-            // If Python isn't actually found (Windows gives a specific error), try next
-            if (errMsg.includes('was not found') || errMsg.includes('cannot find') || errMsg.includes('No such file')) {
-                proc.removeAllListeners();
-                trySpawnPython(remaining);
+            // Only fall back when the Python executable itself is missing (e.g. Windows Store stub)
+            const executableMissing =
+                /python(?:3)?\s+was not found/i.test(errMsg) ||
+                /is not recognized as an internal or external command/i.test(errMsg) ||
+                /No such file or directory:\s*['"]?(python3?|py)['"]?/i.test(errMsg) ||
+                /No installed Python found/i.test(errMsg);
+            if (executableMissing) {
+                fallback('missing executable');
                 return;
             }
 
-            console.error('AI Engine stderr:', errMsg);
-            if (mainWindow) {
-                if (errMsg.includes('camera') || errMsg.includes('webcam') || errMsg.includes('VideoCapture')) {
-                    mainWindow.webContents.send('ai-log', { event: 'camera_error', severity: 'medium', confidence: 1.0 });
-                } else if (errMsg.includes('import') || errMsg.includes('ModuleNotFoundError')) {
-                    mainWindow.webContents.send('ai-log', { event: 'dependency_error', severity: 'low', confidence: 1.0 });
-                }
+            console.error('[AI Engine] stderr:', errMsg);
+            if (/camera|webcam|VideoCapture/i.test(errMsg)) {
+                sendToWindow('ai-log', { event: 'camera_error', severity: 'medium', confidence: 1.0 });
+            } else if (/ModuleNotFoundError|ImportError/i.test(errMsg)) {
+                sendToWindow('ai-log', { event: 'dependency_error', severity: 'high', confidence: 1.0 });
             }
         });
 
         proc.on('close', (code) => {
-            console.log(`AI Engine process exited with code ${code}`);
-            aiProcess = null;
+            if (stdoutBuffer.trim()) {
+                try {
+                    const parsed = JSON.parse(stdoutBuffer.trim());
+                    if (parsed && typeof parsed === 'object') sendToWindow('ai-log', parsed);
+                } catch {}
+                stdoutBuffer = '';
+            }
+            console.log(`[AI Engine] Process exited with code ${code}`);
+            if (aiProcess === proc) {
+                aiProcess = null;
+            }
         });
 
-        // Mark as confirmed running
-        aiProcess = proc;
-        console.log(`🤖 AI Engine started via "${executable}"`);
+        console.log(`[AI Engine] Starting via "${executable}"`);
     }
 
     trySpawnPython(pythonCandidates);
 });
 
 // ─── IPC: End Interview (called when candidate submits answers) ───────────────
-ipcMain.on('end-interview', () => {
-    console.log('📋 Interview ended. Releasing kiosk mode.');
+ipcMain.on('end-interview', (event) => {
+    if (!isTrustedIpcSender(event)) return;
+    console.log('[KIOSK] Interview ended. Releasing kiosk mode.');
     examActive = false;
     isKioskMode = false;
+    isQuitting = true;
 
-    if (mainWindow) {
-        mainWindow.setKiosk(false);
-        mainWindow.setFullScreen(false);
-        mainWindow.setAlwaysOnTop(false);
-        mainWindow.setResizable(true);
-        mainWindow.setMovable(true);
-        mainWindow.setMinimizable(true);
-        mainWindow.setMaximizable(true);
-        mainWindow.setClosable(true);
-    }
-
-    // Unregister security shortcuts
+    clearBlurInterval();
+    releaseKioskLocks();
     unregisterExamShortcuts();
+    stopAiEngine(true);
 
-    // Stop AI process
-    if (aiProcess) {
-        aiProcess.kill();
-        aiProcess = null;
-    }
-
-    // Quit app after brief delay
     setTimeout(() => {
         if (app) app.quit();
-    }, 500);
+    }, 5000);
 });
 
 // ─── Clean Application Exit Handler ──────────────────────────────────
@@ -470,34 +605,19 @@ function performSafeExit(reason = 'User Request') {
     console.log(`[EXIT] Safe exit invoked (${reason}). Releasing locks and shutting down.`);
     examActive = false;
     isKioskMode = false;
+    isQuitting = true;
 
-    // Unregister all blocked shortcuts first
+    clearBlurInterval();
     unregisterExamShortcuts();
+    stopAiEngine(true);
+    releaseKioskLocks();
 
-    // Stop AI process
-    if (aiProcess) {
-        try {
-            if (typeof aiProcess.kill === 'function') aiProcess.kill();
-        } catch (e) {}
-        aiProcess = null;
-    }
-
-    // Release all window restrictions and close
     if (mainWindow && !mainWindow.isDestroyed()) {
         try {
-            mainWindow.setKiosk(false);
-            mainWindow.setFullScreen(false);
-            mainWindow.setAlwaysOnTop(false);
-            mainWindow.setResizable(true);
-            mainWindow.setMovable(true);
-            mainWindow.setMinimizable(true);
-            mainWindow.setMaximizable(true);
-            mainWindow.setClosable(true);
             mainWindow.destroy();
-        } catch (e) {}
+        } catch {}
     }
 
-    // Force quit immediately
     setTimeout(() => {
         if (app) {
             app.exit(0);
@@ -506,11 +626,13 @@ function performSafeExit(reason = 'User Request') {
 }
 
 // IPC: Standard Exit (available from initial launch)
-ipcMain.on('exit-app', () => {
+ipcMain.on('exit-app', (event) => {
+    if (!isTrustedIpcSender(event)) return;
     performSafeExit('exit-app IPC');
 });
 
 // IPC: Emergency Exit (safety valve – always available)
-ipcMain.on('emergency-exit', () => {
+ipcMain.on('emergency-exit', (event) => {
+    if (!isTrustedIpcSender(event)) return;
     performSafeExit('emergency-exit IPC');
 });

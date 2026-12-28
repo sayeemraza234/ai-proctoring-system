@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { io } from 'socket.io-client';
 import {
   AlertCircle, ShieldCheck, ShieldAlert, Activity,
-  Eye, Monitor, Users, Volume2, Send, Check
+  Eye, Monitor, Users, Send, Check
 } from 'lucide-react';
 
 const BACKEND = import.meta.env.VITE_BACKEND_URL
@@ -14,9 +14,12 @@ const BACKEND = import.meta.env.VITE_BACKEND_URL
 
 const ALERT_TITLES = {
   'no_face': 'Face Not Detected',
+  'face_absent': 'Face Not Detected',
   'multiple_faces': 'Multiple Faces Detected',
   'off_screen_gaze': 'Off-Screen Gaze Shift',
   'window_switch_attempt': 'Tab / Window Switch Attempt',
+  'window_switch': 'Tab / Window Switch Attempt',
+  'tab_switch': 'Tab / Window Switch Attempt',
   'keyboard_shortcut_attempt': 'Blocked Keyboard Shortcut',
   'copy_attempt': 'Clipboard Copy Blocked',
   'paste_detected': 'Clipboard Paste Blocked',
@@ -25,99 +28,176 @@ const ALERT_TITLES = {
   'x_attempt': 'Cut Shortcut Blocked',
   'suspicious_material': 'Unauthorized Object Flagged',
   'speech_detected': 'Background Speech Detected',
+  'abnormal_movement': 'Abnormal Movement Detected',
+  'camera_obstructed': 'Camera Obstructed',
   'camera_error': 'Camera Feed Interrupted',
-  'dependency_error': 'System Notice'
+  'dependency_error': 'System Notice',
+  'PROCTOR_WARNING': 'Proctor Warning Issued',
+  'MANUAL_FLAG': 'Manual Incident Flag'
+};
+
+const QUICK_WARNINGS = [
+  { label: 'Eyes on screen', text: 'Please keep eyes on screen' },
+  { label: 'Center webcam', text: 'Ensure webcam is centered' },
+  { label: 'Reduce noise', text: 'Please minimize background noise' }
+];
+
+const parseSafeDate = (val) => {
+  if (!val) return null;
+  const d = val instanceof Date ? val : new Date(val);
+  return Number.isNaN(d.getTime()) ? null : d;
+};
+
+const makeAlertId = (rawId) => rawId || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+const getAuthToken = () => {
+  try {
+    return window.localStorage.getItem('proctorai_token')
+      || window.sessionStorage.getItem('proctorai_token')
+      || null;
+  } catch {
+    return null;
+  }
 };
 
 const AlertsPanel = ({ roomId, onSendCandidateWarning }) => {
   const [alerts, setAlerts] = useState([]);
   const [activeFilter, setActiveFilter] = useState('all');
   const [sentWarning, setSentWarning] = useState(null);
+  const [logsNotice, setLogsNotice] = useState(null);
+  const warningTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (warningTimerRef.current) {
+        clearTimeout(warningTimerRef.current);
+        warningTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setAlerts([]);
+    setLogsNotice(null);
     if (!roomId) return;
+
+    const controller = new AbortController();
+    let cancelled = false;
 
     const fetchLogs = async () => {
       try {
-        const res = await fetch(`${BACKEND}/api/interviews/${roomId}/logs`);
-        if (res.ok) {
-          const data = await res.json();
-          const mapped = data.map(log => ({
-            id: log.id || log._id || Date.now() + Math.random(),
-            timestamp: new Date(log.timestamp),
-            event: log.event || log.anomalyType,
-            severity: log.severity || 'medium',
-            confidence: log.confidence || 1.0,
-            details: log.details || '',
-            count: 1
-          }));
-          setAlerts(mapped);
+        const token = getAuthToken();
+        const res = await fetch(`${BACKEND}/api/interviews/${roomId}/logs`, {
+          signal: controller.signal,
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined
+        });
+        if (cancelled) return;
+        if (res.status === 401) {
+          setLogsNotice('Session expired. Please sign in again to view activity history.');
+          return;
         }
+        if (res.status === 429) {
+          setLogsNotice('Too many requests. Please wait a moment and try again.');
+          return;
+        }
+        if (!res.ok) {
+          setLogsNotice('Unable to load activity history right now.');
+          return;
+        }
+        const data = await res.json();
+        if (cancelled || !Array.isArray(data)) return;
+        const mapped = data.map(log => ({
+          id: makeAlertId(log.id || log._id),
+          timestamp: parseSafeDate(log.timestamp) || new Date(),
+          event: String(log.event || log.anomalyType || 'anomaly_event'),
+          severity: String(log.severity || 'medium').toLowerCase(),
+          confidence: Number.isFinite(Number(log.confidence)) ? Number(log.confidence) : 1.0,
+          details: log.details || '',
+          count: 1
+        }));
+        setAlerts(mapped);
       } catch (err) {
-        console.error('Failed to fetch logs:', err);
+        if (err?.name !== 'AbortError' && !cancelled) {
+          setLogsNotice('Unable to load activity history right now.');
+        }
       }
     };
 
     fetchLogs();
 
-    const socket = io(`${BACKEND}/proctor`);
-    socket.emit('join_room', String(roomId));
+    const socketToken = getAuthToken();
+    const socket = io(`${BACKEND}/proctor`, socketToken ? { auth: { token: socketToken } } : undefined);
+    const joinRoom = () => socket.emit('join_room', String(roomId));
+    socket.on('connect', joinRoom);
+    if (socket.connected) joinRoom();
 
     socket.on('proctor_alert', (data) => {
+      if (!data) return;
       setAlerts(prev => {
-        const newEvent = data.event || data.anomalyType;
+        const newEvent = String(data.event || data.anomalyType || 'anomaly_event');
+        const alertTs = parseSafeDate(data.timestamp) || new Date();
         if (prev.length > 0 && prev[0].event === newEvent) {
           const updated = [...prev];
           updated[0] = {
             ...updated[0],
             count: (updated[0].count || 1) + 1,
-            timestamp: new Date()
+            timestamp: alertTs,
+            details: data.details || updated[0].details
           };
           return updated;
         }
         return [{
-          id: Date.now(),
-          timestamp: new Date(),
+          id: makeAlertId(data.logId || data.id),
+          timestamp: alertTs,
           event: newEvent,
-          severity: data.severity || 'medium',
-          confidence: data.confidence || 1.0,
+          severity: String(data.severity || 'medium').toLowerCase(),
+          confidence: Number.isFinite(Number(data.confidence)) ? Number(data.confidence) : 1.0,
           details: data.details || '',
           count: 1
         }, ...prev];
       });
     });
 
-    return () => socket.disconnect();
+    return () => {
+      cancelled = true;
+      controller.abort();
+      socket.off('connect', joinRoom);
+      socket.off('proctor_alert');
+      socket.disconnect();
+    };
   }, [roomId]);
 
   // Quick broadcast warning to candidate
   const handleQuickWarning = (text) => {
-    if (onSendCandidateWarning) {
-      onSendCandidateWarning(text);
-      setSentWarning(text);
-      setTimeout(() => setSentWarning(null), 3000);
-    }
+    if (!onSendCandidateWarning) return;
+    onSendCandidateWarning(text);
+    setSentWarning(text);
+    if (warningTimerRef.current) clearTimeout(warningTimerRef.current);
+    warningTimerRef.current = setTimeout(() => {
+      setSentWarning(null);
+      warningTimerRef.current = null;
+    }, 3000);
   };
 
   // Count aggregates
+  const sumBy = (predicate) => alerts.filter(predicate).reduce((s, a) => s + (a.count || 1), 0);
   const counts = {
-    offScreen: alerts.filter(a => a.event === 'off_screen_gaze').reduce((s, a) => s + (a.count || 1), 0),
-    tabSwitch: alerts.filter(a => a.event === 'window_switch_attempt').reduce((s, a) => s + (a.count || 1), 0),
-    noFace: alerts.filter(a => a.event === 'no_face' || a.event === 'camera_error').reduce((s, a) => s + (a.count || 1), 0),
-    multiFace: alerts.filter(a => a.event === 'multiple_faces').reduce((s, a) => s + (a.count || 1), 0),
+    offScreen: sumBy(a => a.event === 'off_screen_gaze' || a.event === 'gaze_away'),
+    tabSwitch: sumBy(a => a.event === 'window_switch_attempt' || a.event === 'window_switch' || a.event === 'tab_switch'),
+    noFace: sumBy(a => a.event === 'no_face' || a.event === 'face_absent' || a.event === 'camera_error'),
+    multiFace: sumBy(a => a.event === 'multiple_faces' || a.event === 'multi_face'),
   };
 
   const totalViolations = alerts.reduce((sum, a) => sum + (a.count || 1), 0);
-  const highSeverityCount = alerts.filter(a => a.severity === 'high').reduce((s, a) => s + (a.count || 1), 0);
+  const highSeverityCount = sumBy(a => (a.severity || '').toLowerCase() === 'high' || (a.severity || '').toLowerCase() === 'critical');
 
   const filteredAlerts = activeFilter === 'all'
     ? alerts
-    : alerts.filter(a => a.severity === activeFilter);
+    : alerts.filter(a => (a.severity || '').toLowerCase() === activeFilter);
 
   const fmtTime = (dt) => {
-    if (!dt) return '—';
-    const d = dt instanceof Date ? dt : new Date(dt);
+    const d = parseSafeDate(dt);
+    if (!d) return '—';
     return d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   };
 
@@ -144,7 +224,7 @@ const AlertsPanel = ({ roomId, onSendCandidateWarning }) => {
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
           <Activity size={15} style={{ color: 'var(--primary)' }} />
           <span style={{ fontSize: '13px', fontWeight: '700', color: 'var(--text-primary)' }}>
-            Proctoring Telemetry
+            Session Activity
           </span>
         </div>
         <span className={`badge ${totalViolations === 0 ? 'badge-active' : highSeverityCount > 0 ? 'badge-danger' : 'badge-warning'}`}>
@@ -191,8 +271,8 @@ const AlertsPanel = ({ roomId, onSendCandidateWarning }) => {
             </div>
             <div style={{ fontSize: '11px', color: 'var(--text-secondary)', marginTop: '2px' }} className="truncate">
               {totalViolations === 0
-                ? 'AI vision & environment models report normal behavior.'
-                : `${totalViolations} flagged events in room timeline.`}
+                ? 'No unusual activity detected in this session.'
+                : `${totalViolations} event${totalViolations === 1 ? '' : 's'} recorded in this session.`}
             </div>
           </div>
         </div>
@@ -237,29 +317,26 @@ const AlertsPanel = ({ roomId, onSendCandidateWarning }) => {
         {onSendCandidateWarning && (
           <div style={{ padding: '8px 10px', borderRadius: '8px', background: 'var(--bg-surface)', border: '1px solid var(--border-subtle)' }}>
             <span style={{ fontSize: '10px', fontWeight: '700', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.4px', display: 'block', marginBottom: '6px' }}>
-              Broadcast Reminder to Candidate
+              Send Quick Reminder
             </span>
             <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-              {[
-                'Please keep eyes on screen',
-                'Ensure webcam is centered',
-                'Please minimize background noise'
-              ].map(txt => (
+              {QUICK_WARNINGS.map(item => (
                 <button
-                  key={txt}
+                  key={item.text}
                   type="button"
-                  onClick={() => handleQuickWarning(txt)}
+                  onClick={() => handleQuickWarning(item.text)}
                   className="btn btn-ghost btn-sm"
+                  title={item.text}
                   style={{
                     fontSize: '10px',
                     padding: '3px 8px',
-                    background: sentWarning === txt ? 'var(--success-bg)' : 'var(--bg-elevated)',
-                    border: `1px solid ${sentWarning === txt ? 'var(--success-border)' : 'var(--border-faint)'}`,
-                    color: sentWarning === txt ? 'var(--success)' : 'var(--text-secondary)'
+                    background: sentWarning === item.text ? 'var(--success-bg)' : 'var(--bg-elevated)',
+                    border: `1px solid ${sentWarning === item.text ? 'var(--success-border)' : 'var(--border-faint)'}`,
+                    color: sentWarning === item.text ? 'var(--success)' : 'var(--text-secondary)'
                   }}
                 >
-                  {sentWarning === txt ? <Check size={10} /> : <Send size={10} />}
-                  <span>{txt.split(' ')[2] || txt}</span>
+                  {sentWarning === item.text ? <Check size={10} /> : <Send size={10} />}
+                  <span>{item.label}</span>
                 </button>
               ))}
             </div>
@@ -315,13 +392,19 @@ const AlertsPanel = ({ roomId, onSendCandidateWarning }) => {
               padding: '24px'
             }}>
               <ShieldCheck size={28} style={{ opacity: 0.35, marginBottom: '8px' }} />
-              <div style={{ fontSize: '12px', fontWeight: '600' }}>No Security Incidents</div>
-              <div style={{ fontSize: '11px', marginTop: '2px', opacity: 0.7 }}>Candidate integrity within normal thresholds</div>
+              <div style={{ fontSize: '12px', fontWeight: '600' }}>
+                {logsNotice ? 'History Unavailable' : 'No Incidents Recorded'}
+              </div>
+              <div style={{ fontSize: '11px', marginTop: '2px', opacity: 0.75 }}>
+                {logsNotice || 'No unusual activity has been flagged so far.'}
+              </div>
             </div>
           ) : (
             filteredAlerts.map(a => {
-              const isHigh = a.severity === 'high';
-              const title = ALERT_TITLES[a.event] || a.event.replace(/_/g, ' ');
+              const sev = (a.severity || '').toLowerCase();
+              const isHigh = sev === 'high' || sev === 'critical';
+              const eventKey = a.event || 'anomaly_event';
+              const title = ALERT_TITLES[eventKey] || String(eventKey).replace(/_/g, ' ');
               return (
                 <div
                   key={a.id}

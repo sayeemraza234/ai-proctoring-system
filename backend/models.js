@@ -57,12 +57,12 @@ const interviewSchema = new mongoose.Schema({
     
     // Scheduling
     scheduledAt: { type: Date, default: null },
-    duration: { type: Number, default: 90 }, // minutes (scheduled duration)
-    actualDuration: { type: Number, default: 0 }, // seconds (actual)
+    duration: { type: Number, default: 90, min: 1 }, // minutes (scheduled duration)
+    actualDuration: { type: Number, default: 0, min: 0 }, // seconds (actual)
     
     // Status
     date: { type: Date, default: Date.now },
-    status: { type: String, enum: ['scheduled', 'active', 'completed', 'cancelled', 'no_show'], default: 'scheduled' },
+    status: { type: String, enum: ['scheduled', 'active', 'completed', 'cancelled', 'no_show', 'terminated'], default: 'scheduled' },
     startTime: { type: Date, default: null },
     endTime: { type: Date, default: null },
     
@@ -74,16 +74,16 @@ const interviewSchema = new mongoose.Schema({
     mcqAnswers: { type: String, default: null }, // JSON string
     
     // Proctoring
-    trustScore: { type: Number, default: 100.0 },
+    trustScore: { type: Number, default: 100.0, min: 0, max: 100 },
     
     // AI Evaluation results
     aiEvaluation: { type: String, default: null }, // JSON string with per-question scores
-    aiOverallScore: { type: Number, default: null },
+    aiOverallScore: { type: Number, default: null, min: 0, max: 100 },
     aiSummary: { type: String, default: '' },
     
     // Interviewer notes
     interviewerNotes: { type: String, default: '' },
-    interviewerRating: { type: Number, default: null }, // 1-5 stars
+    interviewerRating: { type: Number, default: null, min: 1, max: 5 }, // 1-5 stars
     decision: { type: String, enum: ['pending', 'hire', 'reject', 'hold', ''], default: 'pending' },
     
     roomId: { type: String, default: null },
@@ -98,7 +98,7 @@ const logSchema = new mongoose.Schema({
     timestamp: { type: Date, default: Date.now },
     anomalyType: { type: String, required: true },
     severity: { type: String, enum: ['low', 'medium', 'high'], required: true },
-    confidence: { type: Number, default: 1.0 },
+    confidence: { type: Number, default: 1.0, min: 0, max: 1 },
     details: { type: String, default: '' },
     // Screenshot/frame reference (future)
     screenshotUrl: { type: String, default: '' }
@@ -112,6 +112,13 @@ const chatSchema = new mongoose.Schema({
     message: { type: String, required: true },
     timestamp: { type: Date, default: Date.now }
 });
+
+// Indexes for common query patterns
+userSchema.index({ role: 1 });
+interviewSchema.index({ candidateId: 1, date: -1 });
+interviewSchema.index({ status: 1 });
+logSchema.index({ interviewId: 1, timestamp: -1 });
+chatSchema.index({ interviewId: 1, timestamp: 1 });
 
 const User = mongoose.model('User', userSchema);
 const Question = mongoose.model('Question', questionSchema);

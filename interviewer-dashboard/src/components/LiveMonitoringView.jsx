@@ -1,11 +1,9 @@
-import React, { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
-  Grid, Maximize2, Minimize2, Split, Camera, Code, Sparkles, PhoneOff, Play,
-  Shield, ShieldAlert, MessageSquare, Flag, Search, Filter,
-  Users, RefreshCw, X, AlertTriangle, CheckCircle2, ChevronRight,
-  Radio, Volume2, Eye, LayoutGrid, Monitor, Tv, Columns
+  Maximize2, Minimize2, Split, Camera, Code, Sparkles, PhoneOff, Play,
+  ShieldAlert, MessageSquare, Flag,
+  Users, X, AlertTriangle, Radio, Tv
 } from 'lucide-react';
-import CandidateCard from './CandidateCard';
 import LiveStreamContainer from './LiveStreamContainer';
 import IncidentDrawer from './IncidentDrawer';
 
@@ -27,31 +25,27 @@ export default function LiveMonitoringView({
   codeOutputError = false,
   isExecuting = false,
   handleRunCode,
+  onClearCodeOutput,
   runAiEvaluation,
   isEvaluating = false,
   aiFollowups = [],
   handleGetAiFollowup,
-  isGeneratingFollowup = false,
-  evaluationRubric = {},
-  setEvaluationRubric,
-  interviewerNotes = '',
-  setInterviewerNotes,
-  interviewerRating = 0,
-  setInterviewerRating,
-  onSaveRubric,
-  BACKEND = ''
+  isGeneratingFollowup = false
 }) {
   // Layout state: Dedicated Full View Terminal
   const [quickExpandCandidate, setQuickExpandCandidate] = useState(null);
   const [isIncidentDrawerOpen, setIsIncidentDrawerOpen] = useState(false);
   const [focusedLayoutMode, setFocusedLayoutMode] = useState('split'); // 'split' | 'videoFocus' | 'codeFocus'
   const [highlightedCandidateId, setHighlightedCandidateId] = useState(null);
+  const highlightTimerRef = useRef(null);
+  const quickExpandRef = useRef(null);
 
   const handleRequestPiP = async (candidate) => {
     const candidateId = candidate.candidate_id || candidate.id;
+    const modalVideoEl = quickExpandRef.current ? quickExpandRef.current.querySelector('video') : null;
     const cardEl = document.getElementById(`candidate-card-${candidateId}`);
-    const videoEl = cardEl ? cardEl.querySelector('video') : null;
-    if (videoEl && document.pictureInPictureEnabled) {
+    const videoEl = modalVideoEl || (cardEl ? cardEl.querySelector('video') : null);
+    if (videoEl && videoEl.readyState >= 1 && document.pictureInPictureEnabled) {
       try {
         if (document.pictureInPictureElement) {
           await document.exitPictureInPicture();
@@ -59,7 +53,7 @@ export default function LiveMonitoringView({
         await videoEl.requestPictureInPicture();
         return;
       } catch (err) {
-        console.warn('PiP request failed, opening Quick-Expand modal:', err);
+        if (import.meta.env.DEV) console.warn('PiP unavailable:', err);
       }
     }
     setQuickExpandCandidate(candidate);
@@ -81,22 +75,66 @@ export default function LiveMonitoringView({
   const [terminateModalCandidate, setTerminateModalCandidate] = useState(null);
   const [terminateReason, setTerminateReason] = useState('Critical integrity policy violation detected during live proctoring.');
   const [terminateDecision, setTerminateDecision] = useState('reject');
+  const [isTerminating, setIsTerminating] = useState(false);
 
   const [broadcastModalOpen, setBroadcastModalOpen] = useState(false);
   const [broadcastMessage, setBroadcastMessage] = useState('');
+  const [isBroadcasting, setIsBroadcasting] = useState(false);
+
+  // Clear highlight timer on unmount
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Keyboard accessibility: Escape closes topmost modal (or exits theater mode)
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      if (e.key !== 'Escape') return;
+      if (quickExpandCandidate) {
+        e.preventDefault();
+        setQuickExpandCandidate(null);
+      } else if (terminateModalCandidate) {
+        e.preventDefault();
+        setTerminateModalCandidate(null);
+      } else if (flagModalCandidate) {
+        e.preventDefault();
+        setFlagModalCandidate(null);
+      } else if (warningModalCandidate) {
+        e.preventDefault();
+        setWarningModalCandidate(null);
+      } else if (broadcastModalOpen) {
+        e.preventDefault();
+        setBroadcastModalOpen(false);
+      } else if (isTheaterMode && !isIncidentDrawerOpen && exitTheaterMode) {
+        e.preventDefault();
+        exitTheaterMode();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    quickExpandCandidate,
+    terminateModalCandidate,
+    flagModalCandidate,
+    warningModalCandidate,
+    broadcastModalOpen,
+    isTheaterMode,
+    isIncidentDrawerOpen,
+    exitTheaterMode
+  ]);
 
   // Auto-select active candidate for Full View terminal
   const currentFocusedCandidate = selectedCandidate
-    ? candidates.find(c => (c.candidate_id || c.id) === (selectedCandidate.candidate_id || selectedCandidate.id)) || selectedCandidate
+    ? candidates.find(c => String(c.candidate_id || c.id) === String(selectedCandidate.candidate_id || selectedCandidate.id)) || selectedCandidate
     : (candidates && candidates.length > 0 ? candidates[0] : null);
 
-  // Calculate live stats summary
-  const totalMonitored = candidates.length;
+  // Calculate active session count
   const activeCount = candidates.filter(c => c.status === 'active' || c.status === 'in_progress').length;
-  const flaggedCount = candidates.filter(c => c.isFlagged || (c.trust_score && c.trust_score < 70)).length;
-  const avgTrust = candidates.length > 0
-    ? Math.round(candidates.reduce((acc, c) => acc + (c.trust_score ?? 100), 0) / candidates.length)
-    : 100;
 
   // Handle Select candidate
   const handleInspectCandidate = (candidate) => {
@@ -128,7 +166,7 @@ export default function LiveMonitoringView({
       setWarningMessage('');
       setSelectedWarningPreset('');
     } catch (err) {
-      console.error('Error sending warning:', err);
+      if (import.meta.env.DEV) console.error('Error sending warning:', err);
     } finally {
       setIsSendingWarning(false);
     }
@@ -166,7 +204,7 @@ export default function LiveMonitoringView({
       setFlagModalCandidate(null);
       setFlagDetails('');
     } catch (err) {
-      console.error('Error flagging incident:', err);
+      if (import.meta.env.DEV) console.error('Error flagging incident:', err);
     } finally {
       setIsFlagging(false);
     }
@@ -174,8 +212,10 @@ export default function LiveMonitoringView({
 
   // Handle terminate session
   const handleConfirmTerminate = async () => {
-    if (!terminateModalCandidate) return;
+    if (!terminateModalCandidate || isTerminating) return;
+    setIsTerminating(true);
     try {
+      const targetId = terminateModalCandidate.candidate_id || terminateModalCandidate.id;
       if (onTerminateInterview) {
         await onTerminateInterview(
           terminateModalCandidate.interview_id || terminateModalCandidate.id,
@@ -183,54 +223,74 @@ export default function LiveMonitoringView({
           terminateDecision
         );
       }
+      if (quickExpandCandidate && String(quickExpandCandidate.candidate_id || quickExpandCandidate.id) === String(targetId)) {
+        setQuickExpandCandidate(null);
+      }
       setTerminateModalCandidate(null);
-      if (currentFocusedCandidate && (currentFocusedCandidate.candidate_id || currentFocusedCandidate.id) === (terminateModalCandidate.candidate_id || terminateModalCandidate.id)) {
-        const remaining = candidates.filter(c => (c.candidate_id || c.id) !== (terminateModalCandidate.candidate_id || terminateModalCandidate.id));
+      if (currentFocusedCandidate && String(currentFocusedCandidate.candidate_id || currentFocusedCandidate.id) === String(targetId)) {
+        const remaining = candidates.filter(c => String(c.candidate_id || c.id) !== String(targetId));
         if (remaining.length > 0 && onSelectCandidate) {
           onSelectCandidate(remaining[0]);
         }
       }
     } catch (err) {
-      console.error('Error terminating interview:', err);
+      if (import.meta.env.DEV) console.error('Error terminating interview:', err);
+    } finally {
+      setIsTerminating(false);
     }
   };
 
   // Handle clicking incident in IncidentDrawer
   const handleSelectIncidentFromDrawer = (inc) => {
-    const targetCandidate = candidates.find(c =>
-      String(c.candidate_id) === String(inc.candidateId) ||
-      String(c.interview_id) === String(inc.roomId) ||
-      String(c.id) === String(inc.candidateId)
-    );
+    if (!inc) return;
+    const incRoom = String(inc.roomId || inc.interviewId || '');
+    const incCand = String(inc.candidateId || '');
+    const targetCandidate = candidates.find(c => {
+      const cId = c.candidate_id ? String(c.candidate_id) : '';
+      const iId = c.interview_id ? String(c.interview_id) : '';
+      const fallbackId = c.id ? String(c.id) : '';
+      return (
+        (incRoom && (iId === incRoom || fallbackId === incRoom)) ||
+        (incCand && (cId === incCand || iId === incCand || fallbackId === incCand))
+      );
+    });
 
     if (targetCandidate) {
-      setHighlightedCandidateId(targetCandidate.candidate_id || targetCandidate.id);
-      onSelectCandidate(targetCandidate);
+      const targetKey = targetCandidate.candidate_id || targetCandidate.id;
+      setHighlightedCandidateId(targetKey);
+      if (onSelectCandidate) onSelectCandidate(targetCandidate);
 
       // Scroll into view if in grid mode
-      const cardEl = document.getElementById(`candidate-card-${targetCandidate.candidate_id || targetCandidate.id}`);
+      const cardEl = document.getElementById(`candidate-card-${targetKey}`);
       if (cardEl) {
         cardEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
 
-      // Clear highlight ring after 3 seconds
-      setTimeout(() => {
+      // Clear highlight ring after 3.5 seconds
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = setTimeout(() => {
         setHighlightedCandidateId(null);
+        highlightTimerRef.current = null;
       }, 3500);
     }
   };
 
   // Handle broadcast warning to all active sessions
   const handleBroadcastWarning = async () => {
-    if (!broadcastMessage.trim()) return;
+    if (!broadcastMessage.trim() || isBroadcasting) return;
     const activeCandidates = candidates.filter(c => c.status === 'active' || c.status === 'in_progress');
-    for (const c of activeCandidates) {
+    setIsBroadcasting(true);
+    try {
       if (onSendWarning) {
-        await onSendWarning(c, `[GLOBAL NOTICE]: ${broadcastMessage.trim()}`);
+        await Promise.allSettled(
+          activeCandidates.map(c => onSendWarning(c, `[GLOBAL NOTICE]: ${broadcastMessage.trim()}`))
+        );
       }
+      setBroadcastModalOpen(false);
+      setBroadcastMessage('');
+    } finally {
+      setIsBroadcasting(false);
     }
-    setBroadcastModalOpen(false);
-    setBroadcastMessage('');
   };
 
   return (
@@ -246,8 +306,8 @@ export default function LiveMonitoringView({
               width: 30,
               height: 30,
               borderRadius: 8,
-              background: 'rgba(99, 102, 241, 0.14)',
-              border: '1px solid rgba(99, 102, 241, 0.3)',
+              background: 'var(--primary-light)',
+              border: '1px solid var(--primary-border)',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
@@ -260,7 +320,7 @@ export default function LiveMonitoringView({
                 Live Proctoring Control
               </h1>
               <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>
-                Multi-feed telemetry & surveillance
+                Real-time video & session monitoring
               </span>
             </div>
           </div>
@@ -274,8 +334,8 @@ export default function LiveMonitoringView({
               alignItems: 'center',
               gap: 6,
               padding: '4px 10px',
-              background: 'rgba(99, 102, 241, 0.12)',
-              border: '1px solid rgba(99, 102, 241, 0.3)',
+              background: 'var(--primary-light)',
+              border: '1px solid var(--primary-border)',
               borderRadius: 8,
               color: 'var(--primary)',
               fontSize: 11,
@@ -292,11 +352,13 @@ export default function LiveMonitoringView({
                   value={currentFocusedCandidate ? (currentFocusedCandidate.candidate_id || currentFocusedCandidate.id) : ''}
                   onChange={(e) => {
                     const found = candidates.find(c => String(c.candidate_id || c.id) === String(e.target.value));
-                    if (found) onSelectCandidate(found);
+                    if (found && onSelectCandidate) onSelectCandidate(found);
                   }}
                   className="form-select"
                   style={{
                     height: 30,
+                    padding: '0 10px',
+                    lineHeight: 'normal',
                     fontSize: 11,
                     fontWeight: 600,
                     minWidth: 160,
@@ -329,13 +391,13 @@ export default function LiveMonitoringView({
             type="button"
             onClick={toggleTheaterMode}
             className={`btn btn-secondary btn-sm ${isTheaterMode ? 'active' : ''}`}
-            title={isTheaterMode ? "Exit Theater Mode (Esc)" : "Theater View: Full viewport distraction-free monitoring"}
+            title={isTheaterMode ? "Exit Theater Mode (Esc)" : "Expand to full-screen monitoring view"}
             style={{
               height: 32,
               display: 'flex',
               alignItems: 'center',
               gap: 6,
-              background: isTheaterMode ? 'rgba(99, 102, 241, 0.16)' : 'var(--bg-elevated)',
+              background: isTheaterMode ? 'var(--primary-light)' : 'var(--bg-elevated)',
               borderColor: isTheaterMode ? 'var(--primary)' : 'var(--border-subtle)',
               color: isTheaterMode ? 'var(--primary)' : 'var(--text-secondary)'
             }}
@@ -350,7 +412,7 @@ export default function LiveMonitoringView({
             onClick={() => setBroadcastModalOpen(true)}
             disabled={activeCount === 0}
             className="btn btn-secondary btn-sm"
-            title="Broadcast a real-time warning to all active candidate sessions"
+            title="Send a notice to all active candidates"
             style={{ height: 32, display: 'flex', alignItems: 'center', gap: 6 }}
           >
             <MessageSquare size={13} />
@@ -367,17 +429,17 @@ export default function LiveMonitoringView({
               display: 'flex',
               alignItems: 'center',
               gap: 6,
-              background: isIncidentDrawerOpen ? 'rgba(99, 102, 241, 0.12)' : 'var(--bg-elevated)',
-              borderColor: isIncidentDrawerOpen ? 'rgba(99, 102, 241, 0.4)' : 'var(--border-subtle)',
+              background: isIncidentDrawerOpen ? 'var(--primary-light)' : 'var(--bg-elevated)',
+              borderColor: isIncidentDrawerOpen ? 'var(--primary-border)' : 'var(--border-subtle)',
               color: isIncidentDrawerOpen ? 'var(--primary)' : 'var(--text-secondary)'
             }}
             title="Toggle Live Activity Audit Feed"
           >
-            <ShieldAlert size={13} style={{ color: incidents.length > 0 ? '#ef4444' : 'currentColor' }} />
+            <ShieldAlert size={13} style={{ color: incidents.length > 0 ? 'var(--danger)' : 'currentColor' }} />
             <span>Audit Feed</span>
             {incidents.length > 0 && (
               <span style={{
-                background: '#ef4444',
+                background: 'var(--danger)',
                 color: '#ffffff',
                 fontSize: 9,
                 fontWeight: 700,
@@ -411,6 +473,7 @@ export default function LiveMonitoringView({
             const isLive = currentFocusedCandidate.status === 'active' || currentFocusedCandidate.status === 'in_progress';
             const trustScore = Math.round(currentFocusedCandidate.trust_score ?? 100);
             const getTrustColor = (score) => score >= 80 ? 'var(--success)' : score >= 50 ? 'var(--warning)' : 'var(--danger)';
+            const isHighlighted = highlightedCandidateId && String(highlightedCandidateId) === String(currentFocusedCandidate.candidate_id || currentFocusedCandidate.id);
 
             return (
               <>
@@ -422,23 +485,27 @@ export default function LiveMonitoringView({
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: 8,
                     borderRadius: 10,
-                    flexShrink: 0
+                    flexShrink: 0,
+                    borderColor: isHighlighted ? 'var(--primary)' : undefined,
+                    transition: 'border-color 150ms cubic-bezier(0.2, 0, 0, 1)'
                   }}
                 >
                   {/* Candidate Identity */}
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: '1 1 240px' }}>
 
                       <div style={{
                         width: 34,
                         height: 34,
                         borderRadius: 8,
-                        background: 'linear-gradient(135deg, #6366f1 0%, #4338ca 100%)',
+                        background: 'var(--primary)',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
                         color: '#ffffff',
-                        fontWeight: 800,
+                        fontWeight: 700,
                         fontSize: 13,
                         flexShrink: 0
                       }}>
@@ -454,7 +521,7 @@ export default function LiveMonitoringView({
                             {isLive ? 'LIVE' : currentFocusedCandidate.status}
                           </span>
                         </div>
-                        <div style={{ fontSize: 11, color: 'var(--text-muted)', display: 'flex', gap: 8 }}>
+                        <div style={{ fontSize: 11, color: 'var(--text-muted)', display: 'flex', flexWrap: 'wrap', columnGap: 8, rowGap: 2 }}>
                           <span>Role: {currentFocusedCandidate.job_role || currentFocusedCandidate.role || 'Software Engineer'}</span>
                           <span>•</span>
                           <span>Session ID: #{String(currentFocusedCandidate.interview_id || currentFocusedCandidate.id || '').slice(-6)}</span>
@@ -465,14 +532,14 @@ export default function LiveMonitoringView({
                     </div>
 
                     {/* Sub-Layout Mode & Focused Actions */}
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                       {/* Split / Video / Code Focus Buttons */}
                       <div className="density-toggle-group">
                         <button
                           type="button"
                           onClick={() => setFocusedLayoutMode('split')}
                           className={`density-btn ${focusedLayoutMode === 'split' ? 'active' : ''}`}
-                          title="Split Mode (Video & Live Code)"
+                          title="Show video and live code side by side"
                         >
                           <Split size={13} />
                           <span>Split</span>
@@ -490,7 +557,7 @@ export default function LiveMonitoringView({
                           type="button"
                           onClick={() => setFocusedLayoutMode('codeFocus')}
                           className={`density-btn ${focusedLayoutMode === 'codeFocus' ? 'active' : ''}`}
-                          title="Code Editor & Console Focus"
+                          title="Focus on live code editor and output"
                         >
                           <Code size={13} />
                           <span>Code Focus</span>
@@ -502,6 +569,7 @@ export default function LiveMonitoringView({
                         type="button"
                         onClick={() => {
                           setWarningModalCandidate(currentFocusedCandidate);
+                          setSelectedWarningPreset(warningPresets[0]);
                           setWarningMessage(warningPresets[0]);
                         }}
                         className="btn btn-secondary btn-sm"
@@ -528,7 +596,7 @@ export default function LiveMonitoringView({
                           onClick={runAiEvaluation}
                           disabled={isEvaluating}
                           className="btn btn-primary btn-sm"
-                          title="Run automated Gemini AI Code & Proctoring evaluation"
+                          title="Run automated code & proctoring evaluation"
                         >
                           <Sparkles size={12} />
                           <span>{isEvaluating ? 'Evaluating...' : 'AI Evaluation'}</span>
@@ -594,6 +662,7 @@ export default function LiveMonitoringView({
                                 <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-primary)' }}>AI Co-Pilot Follow-Ups</span>
                               </div>
                               <button
+                                type="button"
                                 onClick={handleGetAiFollowup}
                                 disabled={isGeneratingFollowup}
                                 className="btn btn-ghost btn-sm"
@@ -613,12 +682,13 @@ export default function LiveMonitoringView({
                                       borderRadius: 6,
                                       background: 'var(--bg-elevated)',
                                       border: '1px solid var(--border-subtle)',
+                                      borderLeft: '2px solid var(--primary)',
                                       fontSize: 11,
                                       color: 'var(--text-secondary)',
                                       lineHeight: 1.5
                                     }}
                                   >
-                                    💡 {q}
+                                    {q}
                                   </div>
                                 ))
                               ) : (
@@ -664,13 +734,14 @@ export default function LiveMonitoringView({
 
                           {handleRunCode && (
                             <button
+                              type="button"
                               onClick={() => handleRunCode(candidateLiveCode || '')}
                               disabled={isExecuting}
                               className="btn btn-secondary btn-sm"
                               style={{ height: 26, fontSize: 10, padding: '0 8px' }}
                             >
                               <Play size={10} />
-                              <span>{isExecuting ? 'Running...' : 'Run in Sandbox'}</span>
+                              <span>{isExecuting ? 'Running...' : 'Run Code'}</span>
                             </button>
                           )}
                         </div>
@@ -679,14 +750,14 @@ export default function LiveMonitoringView({
                         <div style={{ flex: 1, position: 'relative', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
                           <textarea
                             readOnly
-                            value={candidateLiveCode || '// Waiting for candidate to type code in their terminal editor...\n// Updates are mirrored here in real time.'}
+                            value={candidateLiveCode || '// Waiting for the candidate to start coding...\n// Changes appear here in real time.'}
                             className="form-textarea"
                             style={{
                               flex: 1,
                               borderRadius: 0,
                               border: 'none',
-                              background: '#040711',
-                              color: '#cbd5e1',
+                              background: '#0d1117',
+                              color: '#e6edf3',
                               fontFamily: "'JetBrains Mono', monospace",
                               fontSize: 12,
                               lineHeight: 1.7,
@@ -701,7 +772,8 @@ export default function LiveMonitoringView({
                               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, fontSize: 10, color: 'var(--text-muted)' }}>
                                 <span>OUTPUT CONSOLE</span>
                                 <button
-                                  onClick={() => {}}
+                                  type="button"
+                                  onClick={() => onClearCodeOutput && onClearCodeOutput()}
                                   style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer' }}
                                 >
                                   Clear
@@ -724,7 +796,7 @@ export default function LiveMonitoringView({
                     No Candidate Selected
                   </h3>
                   <p style={{ fontSize: 12, color: 'var(--text-muted)', margin: '4px 0 0' }}>
-                    Select a candidate from the top selector or Candidates tab to open their full-view monitoring terminal.
+                    Select a candidate from the list above or the Candidates tab to begin monitoring.
                   </p>
                 </div>
               </div>
@@ -746,11 +818,21 @@ export default function LiveMonitoringView({
          MODAL 1: INTERVENE / SEND WARNING NOTIFICATION
          ══════════════════════════════════════════════════════════════════════ */}
       {warningModalCandidate && (
-        <div className="modal-backdrop animate-fade-in" role="dialog" aria-modal="true">
-          <div className="modal-card" style={{ maxWidth: 480 }}>
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Send Proctor Warning"
+          onClick={() => setWarningModalCandidate(null)}
+        >
+          <div
+            className="modal-panel"
+            style={{ maxWidth: 480, padding: 20 }}
+            onClick={e => e.stopPropagation()}
+          >
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <div style={{ width: 28, height: 28, borderRadius: 6, background: 'rgba(245, 158, 11, 0.12)', color: '#f59e0b', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                <div style={{ width: 28, height: 28, borderRadius: 6, background: 'var(--warning-bg)', color: 'var(--warning)', border: '1px solid var(--warning-border)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                   <AlertTriangle size={15} />
                 </div>
                 <h3 style={{ fontSize: 14, fontWeight: 700, margin: 0, color: 'var(--text-primary)' }}>
@@ -758,6 +840,8 @@ export default function LiveMonitoringView({
                 </h3>
               </div>
               <button
+                type="button"
+                aria-label="Close warning dialog"
                 onClick={() => setWarningModalCandidate(null)}
                 className="btn btn-ghost btn-icon btn-sm"
               >
@@ -766,7 +850,7 @@ export default function LiveMonitoringView({
             </div>
 
             <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 12 }}>
-              Issuing warning to <strong>{warningModalCandidate.candidate_name || warningModalCandidate.fullname}</strong>. This alert will pop up on the candidate's exam screen instantly and log in the audit trail.
+              Issuing warning to <strong>{warningModalCandidate.candidate_name || warningModalCandidate.fullname}</strong>. This message will appear on the candidate&apos;s screen right away and be saved to the session log.
             </div>
 
             {/* Quick Warning Presets */}
@@ -786,8 +870,8 @@ export default function LiveMonitoringView({
                       fontSize: 11,
                       padding: '6px 10px',
                       borderRadius: 6,
-                      background: selectedWarningPreset === preset ? 'rgba(99, 102, 241, 0.12)' : 'var(--bg-elevated)',
-                      border: `1px solid ${selectedWarningPreset === preset ? 'rgba(99, 102, 241, 0.35)' : 'var(--border-subtle)'}`,
+                      background: selectedWarningPreset === preset ? 'var(--primary-light)' : 'var(--bg-elevated)',
+                      border: `1px solid ${selectedWarningPreset === preset ? 'var(--primary-border)' : 'var(--border-subtle)'}`,
                       color: selectedWarningPreset === preset ? 'var(--primary)' : 'var(--text-secondary)',
                       whiteSpace: 'normal',
                       height: 'auto'
@@ -841,11 +925,21 @@ export default function LiveMonitoringView({
          MODAL 2: MANUAL INCIDENT FLAGGING
          ══════════════════════════════════════════════════════════════════════ */}
       {flagModalCandidate && (
-        <div className="modal-backdrop animate-fade-in" role="dialog" aria-modal="true">
-          <div className="modal-card" style={{ maxWidth: 500 }}>
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Flag Proctoring Incident"
+          onClick={() => setFlagModalCandidate(null)}
+        >
+          <div
+            className="modal-panel"
+            style={{ maxWidth: 500, padding: 20 }}
+            onClick={e => e.stopPropagation()}
+          >
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <div style={{ width: 28, height: 28, borderRadius: 6, background: 'rgba(239, 68, 68, 0.12)', color: '#ef4444', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                <div style={{ width: 28, height: 28, borderRadius: 6, background: 'var(--danger-bg)', color: 'var(--danger)', border: '1px solid var(--danger-border)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                   <Flag size={15} />
                 </div>
                 <h3 style={{ fontSize: 14, fontWeight: 700, margin: 0, color: 'var(--text-primary)' }}>
@@ -853,6 +947,8 @@ export default function LiveMonitoringView({
                 </h3>
               </div>
               <button
+                type="button"
+                aria-label="Close flag incident dialog"
                 onClick={() => setFlagModalCandidate(null)}
                 className="btn btn-ghost btn-icon btn-sm"
               >
@@ -880,9 +976,9 @@ export default function LiveMonitoringView({
                       fontSize: 10,
                       padding: '4px 8px',
                       borderRadius: 6,
-                      background: flagTag === item.label ? 'rgba(239, 68, 68, 0.15)' : 'var(--bg-elevated)',
-                      border: `1px solid ${flagTag === item.label ? 'rgba(239, 68, 68, 0.4)' : 'var(--border-subtle)'}`,
-                      color: flagTag === item.label ? '#ef4444' : 'var(--text-secondary)'
+                      background: flagTag === item.label ? 'var(--danger-bg)' : 'var(--bg-elevated)',
+                      border: `1px solid ${flagTag === item.label ? 'var(--danger-border)' : 'var(--border-subtle)'}`,
+                      color: flagTag === item.label ? 'var(--danger)' : 'var(--text-secondary)'
                     }}
                   >
                     {item.label}
@@ -901,7 +997,7 @@ export default function LiveMonitoringView({
                   value={flagSeverity}
                   onChange={e => setFlagSeverity(e.target.value)}
                   className="form-select"
-                  style={{ height: 32, fontSize: 11 }}
+                  style={{ height: 32, padding: '0 10px', lineHeight: 'normal', fontSize: 11 }}
                 >
                   <option value="high">Critical (High)</option>
                   <option value="medium">Warning (Medium)</option>
@@ -917,7 +1013,7 @@ export default function LiveMonitoringView({
                   value={flagPenalty}
                   onChange={e => setFlagPenalty(Number(e.target.value))}
                   className="form-select"
-                  style={{ height: 32, fontSize: 11 }}
+                  style={{ height: 32, padding: '0 10px', lineHeight: 'normal', fontSize: 11 }}
                 >
                   <option value={15}>-15% (Severe breach)</option>
                   <option value={10}>-10% (Major violation)</option>
@@ -969,11 +1065,21 @@ export default function LiveMonitoringView({
          MODAL 3: TERMINATE SESSION CONFIRMATION
          ══════════════════════════════════════════════════════════════════════ */}
       {terminateModalCandidate && (
-        <div className="modal-backdrop animate-fade-in" role="dialog" aria-modal="true">
-          <div className="modal-card" style={{ maxWidth: 440 }}>
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Terminate Session"
+          onClick={() => setTerminateModalCandidate(null)}
+        >
+          <div
+            className="modal-panel"
+            style={{ maxWidth: 440, padding: 20 }}
+            onClick={e => e.stopPropagation()}
+          >
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <div style={{ width: 28, height: 28, borderRadius: 6, background: 'rgba(239, 68, 68, 0.12)', color: '#ef4444', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                <div style={{ width: 28, height: 28, borderRadius: 6, background: 'var(--danger-bg)', color: 'var(--danger)', border: '1px solid var(--danger-border)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                   <PhoneOff size={15} />
                 </div>
                 <h3 style={{ fontSize: 14, fontWeight: 700, margin: 0, color: 'var(--text-primary)' }}>
@@ -981,6 +1087,8 @@ export default function LiveMonitoringView({
                 </h3>
               </div>
               <button
+                type="button"
+                aria-label="Close terminate dialog"
                 onClick={() => setTerminateModalCandidate(null)}
                 className="btn btn-ghost btn-icon btn-sm"
               >
@@ -1000,7 +1108,7 @@ export default function LiveMonitoringView({
                 value={terminateDecision}
                 onChange={e => setTerminateDecision(e.target.value)}
                 className="form-select"
-                style={{ height: 32, fontSize: 11 }}
+                style={{ height: 32, padding: '0 10px', lineHeight: 'normal', fontSize: 11 }}
               >
                 <option value="reject">Reject Candidate (Integrity Breach)</option>
                 <option value="review">Flag for Manual Review</option>
@@ -1032,10 +1140,11 @@ export default function LiveMonitoringView({
               <button
                 type="button"
                 onClick={handleConfirmTerminate}
+                disabled={isTerminating}
                 className="btn btn-danger btn-sm"
               >
                 <PhoneOff size={13} />
-                <span>Terminate Now</span>
+                <span>{isTerminating ? 'Terminating...' : 'Terminate Now'}</span>
               </button>
             </div>
           </div>
@@ -1046,11 +1155,21 @@ export default function LiveMonitoringView({
          MODAL 4: BROADCAST NOTICE TO ALL ACTIVE SESSIONS
          ══════════════════════════════════════════════════════════════════════ */}
       {broadcastModalOpen && (
-        <div className="modal-backdrop animate-fade-in" role="dialog" aria-modal="true">
-          <div className="modal-card" style={{ maxWidth: 460 }}>
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Broadcast Proctor Notice"
+          onClick={() => setBroadcastModalOpen(false)}
+        >
+          <div
+            className="modal-panel"
+            style={{ maxWidth: 460, padding: 20 }}
+            onClick={e => e.stopPropagation()}
+          >
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <div style={{ width: 28, height: 28, borderRadius: 6, background: 'rgba(99, 102, 241, 0.12)', color: 'var(--primary)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                <div style={{ width: 28, height: 28, borderRadius: 6, background: 'var(--primary-light)', color: 'var(--primary)', border: '1px solid var(--primary-border)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                   <Radio size={15} />
                 </div>
                 <h3 style={{ fontSize: 14, fontWeight: 700, margin: 0, color: 'var(--text-primary)' }}>
@@ -1058,6 +1177,8 @@ export default function LiveMonitoringView({
                 </h3>
               </div>
               <button
+                type="button"
+                aria-label="Close broadcast dialog"
                 onClick={() => setBroadcastModalOpen(false)}
                 className="btn btn-ghost btn-icon btn-sm"
               >
@@ -1073,7 +1194,7 @@ export default function LiveMonitoringView({
               <textarea
                 value={broadcastMessage}
                 onChange={e => setBroadcastMessage(e.target.value)}
-                placeholder="e.g. System reminder: 15 minutes remaining. Please finalize submissions and ensure webcam is unblocked."
+                placeholder="e.g. 15 minutes remaining. Please save your work and keep your camera visible."
                 className="form-textarea"
                 rows={3}
                 style={{ fontSize: 12 }}
@@ -1091,11 +1212,11 @@ export default function LiveMonitoringView({
               <button
                 type="button"
                 onClick={handleBroadcastWarning}
-                disabled={!broadcastMessage.trim()}
+                disabled={isBroadcasting || !broadcastMessage.trim()}
                 className="btn btn-primary btn-sm"
               >
                 <Radio size={13} />
-                <span>Send Broadcast to All</span>
+                <span>{isBroadcasting ? 'Broadcasting...' : 'Send Broadcast to All'}</span>
               </button>
             </div>
           </div>
@@ -1113,14 +1234,16 @@ export default function LiveMonitoringView({
 
         return (
           <div
-            className="modal-backdrop animate-fade-in"
+            className="modal-overlay"
             style={{ zIndex: 11000, padding: 16 }}
             role="dialog"
             aria-modal="true"
+            aria-label={`Expanded stream for ${c.candidate_name || c.fullname || 'Candidate'}`}
             onClick={() => setQuickExpandCandidate(null)}
           >
             <div
-              className="modal-card"
+              ref={quickExpandRef}
+              className="modal-panel"
               style={{
                 maxWidth: 960,
                 width: '100%',
@@ -1130,8 +1253,8 @@ export default function LiveMonitoringView({
                 padding: 0,
                 overflow: 'hidden',
                 background: 'var(--bg-card)',
-                boxShadow: '0 24px 60px rgba(0, 0, 0, 0.65)',
-                border: '1px solid var(--border-default)'
+                boxShadow: 'var(--shadow-xl)',
+                border: '1px solid var(--border-medium)'
               }}
               onClick={e => e.stopPropagation()}
             >
@@ -1149,12 +1272,12 @@ export default function LiveMonitoringView({
                     width: 36,
                     height: 36,
                     borderRadius: 8,
-                    background: 'linear-gradient(135deg, #6366f1 0%, #4338ca 100%)',
+                    background: 'var(--primary)',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
                     color: '#ffffff',
-                    fontWeight: 800,
+                    fontWeight: 700,
                     fontSize: 14
                   }}>
                     {(c.candidate_name || c.fullname || 'C')[0].toUpperCase()}
@@ -1189,7 +1312,7 @@ export default function LiveMonitoringView({
                     gap: 6
                   }}>
                     <span style={{ color: 'var(--text-muted)' }}>Trust Score:</span>
-                    <strong style={{ fontFamily: 'JetBrains Mono', color: getTrustColor(trustScore) }}>{trustScore}%</strong>
+                    <strong style={{ fontFamily: "'JetBrains Mono', monospace", color: getTrustColor(trustScore) }}>{trustScore}%</strong>
                   </div>
 
                   <button
@@ -1210,7 +1333,7 @@ export default function LiveMonitoringView({
                       handleInspectCandidate(c);
                     }}
                     className="btn btn-secondary btn-sm"
-                    title="Open in deep-dive Focus Mode with live code editor"
+                    title="Open full monitoring view with live code editor"
                     style={{ height: 30, display: 'flex', alignItems: 'center', gap: 5 }}
                   >
                     <Maximize2 size={12} />
@@ -1219,6 +1342,7 @@ export default function LiveMonitoringView({
 
                   <button
                     type="button"
+                    aria-label="Close expanded stream"
                     onClick={() => setQuickExpandCandidate(null)}
                     className="btn btn-ghost btn-icon btn-sm"
                     style={{ width: 30, height: 30 }}
@@ -1229,12 +1353,12 @@ export default function LiveMonitoringView({
               </div>
 
               {/* Feed Body */}
-              <div style={{ flex: 1, minHeight: 380, maxHeight: 520, background: '#0a0b10', position: 'relative' }}>
+              <div style={{ flex: 1, minHeight: 380, maxHeight: 520, background: '#0d1117', position: 'relative', overflow: 'hidden' }}>
                 <LiveStreamContainer
                   candidate={c}
                   roomId={c.interview_id || c.id}
+                  isLive={isLive}
                   height={460}
-                  isFocused={true}
                 />
               </div>
 
@@ -1253,6 +1377,7 @@ export default function LiveMonitoringView({
                     type="button"
                     onClick={() => {
                       setWarningModalCandidate(c);
+                      setSelectedWarningPreset(warningPresets[0]);
                       setWarningMessage(warningPresets[0]);
                     }}
                     className="btn btn-secondary btn-sm"

@@ -6,7 +6,7 @@
  */
 
 function analyzeCodeSnippet(code, questionTitle = 'Coding Problem') {
-  const cleanCode = (code || '').trim();
+  const cleanCode = (typeof code === 'string' ? code : String(code || '')).trim();
   const lines = cleanCode.split('\n').filter(l => l.trim().length > 0);
   const isDefaultOrEmpty = cleanCode.length === 0 ||
     cleanCode.includes('// Waiting for candidate') ||
@@ -49,7 +49,9 @@ function analyzeCodeSnippet(code, questionTitle = 'Coding Problem') {
   if (hasCondition) correctness += 1;
   if (hasEdgeCheck) correctness += 1;
 
-  if (hasLoop && !cleanCode.includes('for (let i = 0') && cleanCode.includes('for (let j = 0')) {
+  const loopMatches = cleanCode.match(/\b(for|while)\s*\(/g) || [];
+  const hasNestedLoop = loopMatches.length >= 2 && /\b(for|while)\s*\([^)]*\)\s*\{[\s\S]*?\b(for|while)\s*\(/.test(cleanCode);
+  if (hasNestedLoop) {
     efficiency -= 1; // nested loop check
   } else if (hasDataStructure && hasLoop) {
     efficiency += 1; // hash map optimization pattern
@@ -96,18 +98,26 @@ function generateSmartEvaluation({
   trustScore = 100,
   proctoringLogs = []
 } = {}) {
-  const normScore = Math.min(100, Math.max(0, Math.round(Number(trustScore) || 100)));
+  const hasExplicitTrust = trustScore !== null && trustScore !== undefined && String(trustScore).trim() !== '';
+  const parsedTrust = hasExplicitTrust ? Number(trustScore) : NaN;
+  const normScore = Number.isFinite(parsedTrust) ? Math.min(100, Math.max(0, Math.round(parsedTrust))) : 100;
 
   // Ensure questions list
-  const evaluatedQuestions = questions && questions.length > 0
+  const evaluatedQuestions = Array.isArray(questions) && questions.length > 0
     ? questions
     : [{ title: 'Core Technical Problem Solving', difficulty: 'medium', topic: 'Algorithms & Architecture', description: 'Technical coding assessment' }];
 
   const perQuestion = evaluatedQuestions.map((q, idx) => {
-    const code = submissions[idx] || (submissions.length === 1 ? submissions[0] : '');
-    const analysis = analyzeCodeSnippet(code, q.title || `Problem ${idx + 1}`);
+    let code = '';
+    if (Array.isArray(submissions)) {
+      code = submissions[idx] ?? (submissions.length === 1 && evaluatedQuestions.length === 1 ? submissions[0] : '');
+    } else if (submissions && typeof submissions === 'object') {
+      const qId = q && (q._id || q.id);
+      code = (qId && submissions[String(qId)]) ?? submissions[String(idx)] ?? '';
+    }
+    const analysis = analyzeCodeSnippet(code, q?.title || `Problem ${idx + 1}`);
     return {
-      questionTitle: q.title || `Exercise ${idx + 1}`,
+      questionTitle: q?.title || `Exercise ${idx + 1}`,
       ...analysis
     };
   });
@@ -123,24 +133,26 @@ function generateSmartEvaluation({
   const overallScore = Math.round((techSubScore * 0.7) + (normScore * 0.3));
 
   // Determine Level
-  let technicalLevel = 'Mid-Level';
+  let technicalLevel;
   if (overallScore >= 88) technicalLevel = 'Senior';
   else if (overallScore >= 78) technicalLevel = 'Mid-Senior';
   else if (overallScore >= 65) technicalLevel = 'Mid-Level';
   else technicalLevel = 'Junior';
 
   // Determine Recommendation
-  let recommendation = 'hire';
+  let recommendation;
   if (overallScore >= 75 && normScore >= 70) recommendation = 'hire';
   else if (overallScore >= 60 && normScore >= 50) recommendation = 'consider';
   else recommendation = 'reject';
 
   // Summary narration
-  const integrityComment = normScore >= 85
+  const logsArr = Array.isArray(proctoringLogs) ? proctoringLogs : [];
+  const majorViolations = logsArr.filter(l => l && l.severity === 'high').length;
+  const integrityComment = normScore >= 85 && majorViolations === 0
     ? `Exceptional session integrity maintained (${normScore}%) with 0 major compliance violations.`
     : normScore >= 60
-      ? `Acceptable integrity score (${normScore}%) with minor peripheral gaze or audio events recorded.`
-      : `High risk integrity flags noted (${normScore}% trust rating). Recommend reviewing session proctoring audit log.`;
+      ? `Acceptable integrity score (${normScore}%) with ${majorViolations > 0 ? `${majorViolations} major and/or ` : ''}minor peripheral gaze or audio events recorded.`
+      : `High risk integrity flags noted (${normScore}% trust rating${majorViolations > 0 ? `, ${majorViolations} high-severity event${majorViolations === 1 ? '' : 's'}` : ''}). Recommend reviewing session proctoring audit log.`;
 
   const summary = `${candidateName} demonstrates proficient technical capability for the ${jobRole} position (Composite Rating: ${overallScore}/100, Level: ${technicalLevel}). Code exhibits structured algorithmic logic, consistent variable semantics, and good problem decomposition. ${integrityComment}`;
 

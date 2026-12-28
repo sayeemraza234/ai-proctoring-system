@@ -1,4 +1,6 @@
+const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 // Load environment variables with fallback from local directory and parent root
 require('dotenv').config({ path: path.resolve(__dirname, '.env') });
 require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
@@ -18,10 +20,281 @@ const { generateSmartEvaluation } = require('./evaluationGenerator');
 const app = express();
 const server = http.createServer(app);
 
-app.use(cors());
+const ALLOWED_ORIGIN_LIST = process.env.CORS_ORIGIN
+    ? process.env.CORS_ORIGIN.split(',').map(o => o.trim()).filter(Boolean)
+    : null;
+const isProduction = process.env.NODE_ENV === 'production';
+
+// Never allow wildcard CORS with credentials; only enable credentials for explicit allowlists.
+const corsOptions = ALLOWED_ORIGIN_LIST && ALLOWED_ORIGIN_LIST.length > 0
+    ? {
+        origin(origin, callback) {
+            if (!origin || ALLOWED_ORIGIN_LIST.includes(origin)) return callback(null, true);
+            return callback(null, false);
+        },
+        credentials: true
+    }
+    : { origin: '*', credentials: false };
+
+app.disable('x-powered-by');
+
+// Strict security response headers
+app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=(), payment=(), usb=()');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    if (isProduction || req.secure || req.headers['x-forwarded-proto'] === 'https') {
+        res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+});
+
+app.use(cors(corsOptions));
 app.use(express.json({ limit: '10mb' }));
 
+// Strip NoSQL operator keys ($) and prototype-pollution keys (__proto__, constructor, prototype)
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+function sanitizeInput(value, depth = 0) {
+    if (depth > 12 || value === null || typeof value !== 'object') return value;
+    if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i++) {
+            value[i] = sanitizeInput(value[i], depth + 1);
+        }
+        return value;
+    }
+    for (const key of Object.keys(value)) {
+        if (key.startsWith('$') || FORBIDDEN_KEYS.has(key)) {
+            delete value[key];
+            continue;
+        }
+        value[key] = sanitizeInput(value[key], depth + 1);
+    }
+    return value;
+}
+
+app.use((req, res, next) => {
+    if (req.body && typeof req.body === 'object') sanitizeInput(req.body);
+    if (req.query && typeof req.query === 'object') sanitizeInput(req.query);
+    if (req.params && typeof req.params === 'object') sanitizeInput(req.params);
+    next();
+});
+
+// Lightweight dependency-free in-memory rate limiter
+function createRateLimiter({ windowMs, max, keyPrefix = 'api' }) {
+    const hits = new Map();
+    const cleanupTimer = setInterval(() => {
+        const now = Date.now();
+        for (const [key, entry] of hits.entries()) {
+            if (now >= entry.resetAt) hits.delete(key);
+        }
+    }, Math.max(windowMs, 60_000));
+    if (typeof cleanupTimer.unref === 'function') cleanupTimer.unref();
+
+    return (req, res, next) => {
+        const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+        const bucketKey = `${keyPrefix}:${ip}`;
+        const now = Date.now();
+        let entry = hits.get(bucketKey);
+        if (!entry || now >= entry.resetAt) {
+            entry = { count: 0, resetAt: now + windowMs };
+            hits.set(bucketKey, entry);
+        }
+        entry.count += 1;
+        if (entry.count > max) {
+            const retryAfterSec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+            res.setHeader('Retry-After', String(retryAfterSec));
+            return res.status(429).json({
+                error: 'Too many requests. Please wait a moment and try again.'
+            });
+        }
+        next();
+    };
+}
+
+const rateLimitAuthMax = Math.max(1, Number(process.env.RATE_LIMIT_AUTH_MAX) || 20);
+const rateLimitAiMax = Math.max(1, Number(process.env.RATE_LIMIT_AI_MAX) || 60);
+const rateLimitApiMax = Math.max(1, Number(process.env.RATE_LIMIT_API_MAX) || 300);
+
+const authRateLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: rateLimitAuthMax, keyPrefix: 'auth' });
+const aiRateLimiter = createRateLimiter({ windowMs: 60 * 1000, max: rateLimitAiMax, keyPrefix: 'ai' });
+const generalRateLimiter = createRateLimiter({ windowMs: 60 * 1000, max: rateLimitApiMax, keyPrefix: 'api' });
+
+app.use('/api', generalRateLimiter);
+
+// ─── Signed Session Token (HMAC-SHA256 JWT, zero extra deps) ─────────────────
+let runtimeJwtSecret = null;
+const revokedTokens = new Map(); // jti -> expMs
+
+function getJwtSecret() {
+    const envSecret = configuredSecret('JWT_SECRET');
+    if (envSecret && envSecret.length >= 16) return envSecret;
+    if (process.env.NODE_ENV === 'production') {
+        throw new Error('JWT_SECRET (at least 16 characters) must be set in production.');
+    }
+    if (!runtimeJwtSecret) {
+        runtimeJwtSecret = crypto.randomBytes(32).toString('hex');
+        if (process.env.NODE_ENV !== 'test') {
+            console.warn('⚠️  JWT_SECRET is not set; using an ephemeral CSPRNG secret for this session.');
+        }
+    }
+    return runtimeJwtSecret;
+}
+
+function base64UrlEncode(input) {
+    return Buffer.from(input).toString('base64url');
+}
+
+function base64UrlDecode(input) {
+    return Buffer.from(input, 'base64url').toString('utf8');
+}
+
+function signToken(user, ttlSeconds = 24 * 60 * 60) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+    const payload = base64UrlEncode(JSON.stringify({
+        sub: String(user._id || user.id),
+        username: user.username,
+        role: user.role,
+        jti: crypto.randomUUID(),
+        iat: nowSec,
+        exp: nowSec + ttlSeconds
+    }));
+    const signingInput = `${header}.${payload}`;
+    const sig = crypto.createHmac('sha256', getJwtSecret()).update(signingInput).digest('base64url');
+    return `${signingInput}.${sig}`;
+}
+
+function pruneRevokedTokens() {
+    const now = Date.now();
+    for (const [jti, expMs] of revokedTokens.entries()) {
+        if (now >= expMs) revokedTokens.delete(jti);
+    }
+}
+
+function verifyToken(token) {
+    if (typeof token !== 'string') return null;
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const [headerB64, payloadB64, sigB64] = parts;
+    if (!headerB64 || !payloadB64 || !sigB64) return null;
+    try {
+        const header = JSON.parse(base64UrlDecode(headerB64));
+        if (header?.alg !== 'HS256') return null;
+        const expectedSig = crypto
+            .createHmac('sha256', getJwtSecret())
+            .update(`${headerB64}.${payloadB64}`)
+            .digest();
+        const actualSig = Buffer.from(sigB64, 'base64url');
+        if (expectedSig.length !== actualSig.length || !crypto.timingSafeEqual(expectedSig, actualSig)) {
+            return null;
+        }
+        const payload = JSON.parse(base64UrlDecode(payloadB64));
+        if (!payload?.sub || !payload?.exp || typeof payload.exp !== 'number') return null;
+        if (Math.floor(Date.now() / 1000) >= payload.exp) return null;
+        if (payload.jti && revokedTokens.has(payload.jti)) return null;
+        return payload;
+    } catch {
+        return null;
+    }
+}
+
+function revokeToken(token) {
+    const payload = verifyToken(token);
+    if (!payload?.jti) return false;
+    pruneRevokedTokens();
+    revokedTokens.set(payload.jti, payload.exp * 1000);
+    return true;
+}
+
+function extractBearerToken(headerValue) {
+    if (typeof headerValue !== 'string') return null;
+    const match = headerValue.match(/^Bearer\s+(\S+)$/i);
+    return match ? match[1] : null;
+}
+
+function attachAuth(req, res, next) {
+    const rawHeader = req.headers.authorization;
+    if (rawHeader === undefined) {
+        req.auth = null;
+        return next();
+    }
+    const token = extractBearerToken(rawHeader);
+    if (!token) {
+        return res.status(401).json({ error: 'Authentication required. Please sign in again.' });
+    }
+    const payload = verifyToken(token);
+    if (!payload) {
+        return res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
+    }
+    req.auth = payload;
+    next();
+}
+
+function requireAuth(req, res, next) {
+    if (!req.auth) {
+        return res.status(401).json({ error: 'Authentication required. Please sign in again.' });
+    }
+    next();
+}
+
+function requireRole(...roles) {
+    return (req, res, next) => {
+        if (!req.auth) {
+            return res.status(401).json({ error: 'Authentication required. Please sign in again.' });
+        }
+        if (!roles.includes(req.auth.role)) {
+            return res.status(403).json({ error: 'You do not have permission to perform this action.' });
+        }
+        next();
+    };
+}
+
+function publicErrorMessage(err, fallback = 'Something went wrong. Please try again.') {
+    if (!err) return fallback;
+    if (err.code === 11000) return 'That username is already in use.';
+    if (err.name === 'ValidationError') return 'Please check the submitted details and try again.';
+    if (err.name === 'CastError') return 'The requested item could not be found.';
+    return fallback;
+}
+
+const ENFORCE_AUTH = String(process.env.ENFORCE_AUTH || '').trim().toLowerCase() === 'true';
+
+app.use('/api', attachAuth);
+
 const PORT = process.env.PORT || 5000;
+
+const INTERVIEW_STATUSES = ['scheduled', 'active', 'completed', 'cancelled', 'no_show', 'terminated'];
+const INTERVIEW_DECISIONS = ['pending', 'hire', 'reject', 'hold', ''];
+const JOB_LEVELS = ['intern', 'junior', 'mid', 'senior', 'lead', 'principal'];
+const QUESTION_TYPES = ['coding', 'mcq', 'behavioral', 'system_design'];
+const QUESTION_DIFFICULTIES = ['easy', 'medium', 'hard'];
+const LOG_SEVERITIES = ['low', 'medium', 'high'];
+
+// ─── Password Hashing Utilities (scrypt with legacy plaintext compatibility) ──
+function hashPassword(password) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const derived = crypto.scryptSync(String(password), salt, 64).toString('hex');
+    return `scrypt:${salt}:${derived}`;
+}
+
+function verifyPassword(inputPassword, storedPassword) {
+    if (typeof inputPassword !== 'string' || typeof storedPassword !== 'string') return false;
+    if (storedPassword.startsWith('scrypt:')) {
+        const parts = storedPassword.split(':');
+        if (parts.length !== 3) return false;
+        const [, salt, keyHex] = parts;
+        const expected = Buffer.from(keyHex, 'hex');
+        if (expected.length === 0) return false;
+        const actual = crypto.scryptSync(inputPassword, salt, expected.length);
+        return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+    }
+    const a = Buffer.from(inputPassword, 'utf8');
+    const b = Buffer.from(storedPassword, 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+}
 
 // ─── Secret Management & Masking Utilities ────────────────────────────────────
 function configuredSecret(name) {
@@ -74,15 +347,72 @@ function sanitizeError(msg, secret) {
     return msg;
 }
 
-// ─── MongoDB Connection ───────────────────────────────────────────────────────
-startMongoDB()
-    .then(async (uri) => {
-        console.log('✅ MongoDB ready at:', uri);
-        try { await cleanupLegacyDemoData(); } catch (e) { console.warn('Cleanup note:', e.message); }
-    })
-    .catch(err => {
-        console.error('Could not start MongoDB:', err.message);
-    });
+function escapeRegex(value) {
+    return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isValidObjectId(id) {
+    return typeof id === 'string' || id instanceof mongoose.Types.ObjectId
+        ? mongoose.Types.ObjectId.isValid(id)
+        : false;
+}
+
+function clampNumber(value, min, max, fallback) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+}
+
+function clampPenalty(value, fallback = 5) {
+    return clampNumber(value, 0, 100, fallback);
+}
+
+function safeJsonStringify(value) {
+    if (value === null || value === undefined) return null;
+    if (typeof value === 'string') return value;
+    return JSON.stringify(value);
+}
+
+async function applyTrustPenalty(interviewId, penalty) {
+    const safePenalty = clampPenalty(penalty, 0);
+    return Interview.findByIdAndUpdate(
+        interviewId,
+        [
+            {
+                $set: {
+                    trustScore: {
+                        $max: [
+                            0,
+                            {
+                                $min: [
+                                    100,
+                                    { $subtract: [{ $ifNull: ['$trustScore', 100] }, safePenalty] }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }
+        ],
+        { returnDocument: 'after', updatePipeline: true }
+    );
+}
+
+// ─── MongoDB Connection (start server only when executed directly) ───────────
+let dbReady = false;
+function bootstrap() {
+    return startMongoDB()
+        .then(async (uri) => {
+            dbReady = true;
+            console.log('✅ MongoDB ready at:', uri);
+            try { await cleanupLegacyDemoData(); } catch (e) { console.warn('Cleanup note:', e.message); }
+            startListening();
+        })
+        .catch(err => {
+            console.error('Could not start MongoDB:', err.message);
+            process.exit(1);
+        });
+}
 
 // ─── Real-World Cleanup of Legacy Demo Data ──────────────────────────────────
 async function cleanupLegacyDemoData() {
@@ -108,21 +438,90 @@ async function cleanupLegacyDemoData() {
 
 // ─── WebSocket Setup ──────────────────────────────────────────────────────────
 const io = new Server(server, {
-    cors: { origin: '*', methods: ['GET', 'POST'] }
+    cors: { origin: corsOptions.origin, methods: ['GET', 'POST'], credentials: corsOptions.credentials }
 });
+
+function verifySocketAuth(socket, next) {
+    const rawToken = socket.handshake?.auth?.token || extractBearerToken(socket.handshake?.headers?.authorization);
+    if (!rawToken) {
+        if (ENFORCE_AUTH) return next(new Error('Authentication required'));
+        socket.data.auth = null;
+        return next();
+    }
+    const payload = verifyToken(rawToken);
+    if (!payload) return next(new Error('Session expired'));
+    socket.data.auth = payload;
+    next();
+}
+
+io.of('/signaling').use(verifySocketAuth);
+io.of('/proctor').use(verifySocketAuth);
+io.of('/chat').use(verifySocketAuth);
 
 // ─── REST Routes ──────────────────────────────────────────────────────────────
 
-app.get('/', (req, res) => res.json({ status: 'ok', service: 'ProctorAI Backend', version: '2.0.0' }));
+app.get('/', (req, res) => res.json({ status: 'ok', service: 'ProctorAI', version: '2.0.0' }));
+app.get('/api/health', (req, res) => res.json({
+    status: 'ok',
+    service: 'ProctorAI',
+    version: '2.0.0',
+    dbReady: dbReady || mongoose.connection.readyState === 1
+}));
 
 // ── Auth ─────────────────────────────────────────────────────────────────────
 
-app.post('/api/login', async (req, res) => {
+app.post('/api/login', authRateLimiter, async (req, res) => {
     try {
-        const { username, password } = req.body;
-        const user = await User.findOne({ username, password });
-        if (!user) return res.status(401).json({ error: 'Invalid credentials' });
+        const { username, password } = req.body || {};
+        if (typeof username !== 'string' || !username.trim() || typeof password !== 'string' || !password) {
+            return res.status(400).json({ error: 'Username and password are required.' });
+        }
+        const trimmedUsername = username.trim();
+        const user = await User.findOne({ username: trimmedUsername });
+        if (!user || !verifyPassword(password, user.password)) {
+            return res.status(401).json({ error: 'Invalid username or password.' });
+        }
 
+        const interview = await Interview.findOne({
+            candidateId: user._id,
+            status: { $in: ['active', 'scheduled'] }
+        }).populate('questions');
+
+        const token = signToken(user);
+
+        res.json({
+            id: user._id, _id: user._id,
+            username: user.username, role: user.role,
+            fullname: user.fullname, email: user.email,
+            company: user.company, job_title: user.jobTitle,
+            jobTitle: user.jobTitle, department: user.department,
+            interview_id: interview ? interview._id : null,
+            interviewId: interview ? interview._id : null,
+            jobRole: interview?.jobRole || '',
+            questions: interview?.questions || [],
+            token
+        });
+    } catch (err) {
+        console.error('[LOGIN] Error:', sanitizeError(err?.message, getGeminiKey()));
+        res.status(500).json({ error: publicErrorMessage(err, 'Unable to sign in right now. Please try again.') });
+    }
+});
+
+app.post('/api/logout', (req, res) => {
+    const token = extractBearerToken(req.headers.authorization);
+    if (token) revokeToken(token);
+    res.json({ success: true });
+});
+
+app.get('/api/me', requireAuth, async (req, res) => {
+    try {
+        if (!isValidObjectId(req.auth.sub)) {
+            return res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
+        }
+        const user = await User.findById(req.auth.sub).select('-password');
+        if (!user) {
+            return res.status(401).json({ error: 'Account not found. Please sign in again.' });
+        }
         const interview = await Interview.findOne({
             candidateId: user._id,
             status: { $in: ['active', 'scheduled'] }
@@ -140,37 +539,45 @@ app.post('/api/login', async (req, res) => {
             questions: interview?.questions || []
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        console.error('[AUTH-ME] Error:', sanitizeError(err?.message, getGeminiKey()));
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
 // ── Candidates ───────────────────────────────────────────────────────────────
 
-app.post('/api/candidates', async (req, res) => {
+app.post('/api/candidates', authRateLimiter, async (req, res) => {
     try {
-        const { username, password, fullname, email, phone } = req.body;
-        if (!username?.trim() || !password || password.length < 6) {
+        const { username, password, fullname, email, phone, jobRole, jobLevel, department, duration } = req.body || {};
+        if (typeof username !== 'string' || !username.trim() || typeof password !== 'string' || password.length < 6) {
             return res.status(400).json({ error: 'Username and a password of at least 6 characters are required.' });
         }
-        const existing = await User.findOne({ username });
+        const cleanUsername = username.trim();
+        const existing = await User.findOne({ username: cleanUsername });
         if (existing) return res.status(400).json({ error: 'Username already exists.' });
 
+        const safeJobLevel = jobLevel && JOB_LEVELS.includes(jobLevel) ? jobLevel : 'mid';
+        const safeDuration = clampNumber(duration, 1, 480, 90);
+
         const user = await User.create({
-            username, password,
-            role: 'candidate', fullname: fullname || username,
-            email: email || '', phone: phone || ''
+            username: cleanUsername,
+            password: hashPassword(password),
+            role: 'candidate',
+            fullname: typeof fullname === 'string' && fullname.trim() ? fullname.trim() : cleanUsername,
+            email: typeof email === 'string' ? email.trim() : '',
+            phone: typeof phone === 'string' ? phone.trim() : ''
         });
 
         const interview = await Interview.create({
             candidateId: user._id,
-            jobRole: 'Software Engineer',
-            jobLevel: 'mid',
-            department: 'Engineering',
+            jobRole: typeof jobRole === 'string' && jobRole.trim() ? jobRole.trim() : 'Software Engineer',
+            jobLevel: safeJobLevel,
+            department: typeof department === 'string' ? department.trim() : 'Engineering',
             status: 'active',
             trustScore: 100,
             questions: [],
             scheduledAt: new Date(),
-            duration: 90
+            duration: safeDuration
         });
 
         res.status(201).json({
@@ -178,22 +585,35 @@ app.post('/api/candidates', async (req, res) => {
             username: user.username, role: 'candidate',
             fullname: user.fullname,
             email: user.email,
+            jobRole: interview.jobRole,
             interview_id: interview._id,
             interviewId: interview._id,
             questions: []
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        if (err?.code === 11000) {
+            return res.status(400).json({ error: 'Username already exists.' });
+        }
+        if (err?.name === 'ValidationError') {
+            return res.status(400).json({ error: publicErrorMessage(err) });
+        }
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
 app.get('/api/candidates', async (req, res) => {
     try {
-        const candidates = await User.find({ role: 'candidate' });
-        const results = [];
-        for (const c of candidates) {
-            const interview = await Interview.findOne({ candidateId: c._id }).sort({ date: -1 });
-            results.push({
+        const candidates = await User.find({ role: 'candidate' }).select('-password');
+        const candidateIds = candidates.map(c => c._id);
+        const interviews = await Interview.find({ candidateId: { $in: candidateIds } }).sort({ date: -1 });
+        const latestByCandidate = new Map();
+        for (const iv of interviews) {
+            const key = String(iv.candidateId);
+            if (!latestByCandidate.has(key)) latestByCandidate.set(key, iv);
+        }
+        const results = candidates.map(c => {
+            const interview = latestByCandidate.get(String(c._id)) || null;
+            return {
                 candidate_id: c._id,
                 candidate_name: c.username,
                 fullname: c.fullname,
@@ -206,88 +626,165 @@ app.get('/api/candidates', async (req, res) => {
                 job_role: interview ? interview.jobRole : '',
                 decision: interview ? interview.decision : 'pending',
                 date: interview ? interview.date : c.createdAt
-            });
-        }
+            };
+        });
         res.json(results);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
 app.get('/api/candidates/:id', async (req, res) => {
     try {
-        const user = await User.findById(req.params.id);
+        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid candidate id' });
+        const user = await User.findById(req.params.id).select('-password');
         if (!user) return res.status(404).json({ error: 'Not found' });
         const interviews = await Interview.find({ candidateId: user._id }).sort({ date: -1 });
         const logs = await Log.find({ interviewId: { $in: interviews.map(i => i._id) } }).sort({ timestamp: -1 }).limit(50);
         res.json({ user, interviews, logs });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
 app.put('/api/candidates/:id', async (req, res) => {
     try {
-        const { username, fullname, email, phone, tags, status, trust_score, decision, interviewerNotes, interviewerRating } = req.body;
-        if (username || fullname || email || phone || tags) {
-            await User.findByIdAndUpdate(req.params.id, {
-                ...(username && { username }),
-                ...(fullname && { fullname }),
-                ...(email && { email }),
-                ...(phone && { phone }),
-                ...(tags && { tags })
-            });
+        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid candidate id' });
+        const { username, fullname, email, phone, tags, status, trust_score, decision, interviewerNotes, interviewerRating } = req.body || {};
+        const existingUser = await User.findById(req.params.id).select('_id');
+        if (!existingUser) return res.status(404).json({ error: 'Candidate not found' });
+
+        if (username !== undefined && (typeof username !== 'string' || !username.trim())) {
+            return res.status(400).json({ error: 'Username must be a non-empty string.' });
         }
-        if (status || trust_score !== undefined || decision || interviewerNotes !== undefined || interviewerRating !== undefined) {
+        if (status !== undefined && !INTERVIEW_STATUSES.includes(status)) {
+            return res.status(400).json({ error: `Invalid status. Allowed: ${INTERVIEW_STATUSES.join(', ')}` });
+        }
+        if (decision !== undefined && !INTERVIEW_DECISIONS.includes(decision)) {
+            return res.status(400).json({ error: `Invalid decision. Allowed: ${INTERVIEW_DECISIONS.filter(Boolean).join(', ')}` });
+        }
+        let parsedTrustScore;
+        if (trust_score !== undefined) {
+            const n = Number(trust_score);
+            if (!Number.isFinite(n)) {
+                return res.status(400).json({ error: 'trust_score must be a finite number.' });
+            }
+            parsedTrustScore = Math.min(100, Math.max(0, n));
+        }
+        let parsedRating;
+        if (interviewerRating !== undefined) {
+            if (interviewerRating === null || interviewerRating === '') {
+                parsedRating = null;
+            } else {
+                const r = Number(interviewerRating);
+                if (!Number.isFinite(r) || r < 1 || r > 5) {
+                    return res.status(400).json({ error: 'interviewerRating must be between 1 and 5.' });
+                }
+                parsedRating = r;
+            }
+        }
+
+        const userUpdate = {};
+        if (username !== undefined) userUpdate.username = username.trim();
+        if (fullname !== undefined) userUpdate.fullname = typeof fullname === 'string' ? fullname : String(fullname);
+        if (email !== undefined) userUpdate.email = typeof email === 'string' ? email : String(email);
+        if (phone !== undefined) userUpdate.phone = typeof phone === 'string' ? phone : String(phone);
+        if (tags !== undefined) userUpdate.tags = Array.isArray(tags) ? tags.map(String) : [];
+
+        if (Object.keys(userUpdate).length > 0) {
+            await User.findByIdAndUpdate(req.params.id, userUpdate, { runValidators: true });
+        }
+
+        const interviewUpdate = {};
+        if (status !== undefined) interviewUpdate.status = status;
+        if (parsedTrustScore !== undefined) interviewUpdate.trustScore = parsedTrustScore;
+        if (decision !== undefined) interviewUpdate.decision = decision;
+        if (interviewerNotes !== undefined) interviewUpdate.interviewerNotes = String(interviewerNotes ?? '');
+        if (parsedRating !== undefined) interviewUpdate.interviewerRating = parsedRating;
+
+        if (Object.keys(interviewUpdate).length > 0) {
             await Interview.findOneAndUpdate(
                 { candidateId: req.params.id },
-                {
-                    ...(status && { status }),
-                    ...(trust_score !== undefined && { trustScore: trust_score }),
-                    ...(decision && { decision }),
-                    ...(interviewerNotes !== undefined && { interviewerNotes }),
-                    ...(interviewerRating !== undefined && { interviewerRating })
-                },
-                { sort: { date: -1 } }
+                interviewUpdate,
+                { sort: { date: -1 }, runValidators: true }
             );
         }
         res.json({ success: true });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        if (err?.code === 11000) {
+            return res.status(400).json({ error: 'Username already exists.' });
+        }
+        if (err?.name === 'ValidationError') {
+            return res.status(400).json({ error: publicErrorMessage(err) });
+        }
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
 app.delete('/api/candidates/:id', async (req, res) => {
     try {
+        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid candidate id' });
+        const existingUser = await User.findById(req.params.id).select('_id');
+        if (!existingUser) return res.status(404).json({ error: 'Candidate not found' });
         const interviews = await Interview.find({ candidateId: req.params.id });
         for (const interview of interviews) {
             await Log.deleteMany({ interviewId: interview._id });
             await Chat.deleteMany({ interviewId: interview._id });
+            roomAnomalyHistory.delete(String(interview._id));
         }
         await Interview.deleteMany({ candidateId: req.params.id });
         await User.findByIdAndDelete(req.params.id);
         res.json({ success: true });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
 // ── Interviewers ─────────────────────────────────────────────────────────────
 
-app.post('/api/interviewers', async (req, res) => {
+app.post('/api/interviewers', authRateLimiter, async (req, res) => {
     try {
-        const { username, password, fullname, email, company, job_title, department, phone, linkedIn } = req.body;
-        const existing = await User.findOne({ username });
+        const { username, password, fullname, email, company, job_title, department, phone, linkedIn } = req.body || {};
+        if (typeof username !== 'string' || !username.trim() || typeof password !== 'string' || password.length < 6) {
+            return res.status(400).json({ error: 'Username and a password of at least 6 characters are required.' });
+        }
+        const cleanUsername = username.trim();
+        const existing = await User.findOne({ username: cleanUsername }).select('_id');
         if (existing) return res.status(400).json({ error: 'Username already exists.' });
 
         const user = await User.create({
-            username, password, role: 'interviewer',
-            fullname, email, company, jobTitle: job_title,
-            department: department || '', phone: phone || '', linkedIn: linkedIn || ''
+            username: cleanUsername,
+            password: hashPassword(password),
+            role: 'interviewer',
+            fullname: typeof fullname === 'string' ? fullname : '',
+            email: typeof email === 'string' ? email : '',
+            company: typeof company === 'string' ? company : '',
+            jobTitle: typeof job_title === 'string' ? job_title : '',
+            department: typeof department === 'string' ? department : '',
+            phone: typeof phone === 'string' ? phone : '',
+            linkedIn: typeof linkedIn === 'string' ? linkedIn : ''
         });
-        res.status(201).json({ id: user._id, username, role: 'interviewer', fullname, email, company, job_title });
+        const token = signToken(user);
+        res.status(201).json({
+            id: user._id,
+            _id: user._id,
+            username: user.username,
+            role: 'interviewer',
+            fullname: user.fullname,
+            email: user.email,
+            company: user.company,
+            job_title: user.jobTitle,
+            token
+        });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        if (err?.code === 11000) {
+            return res.status(400).json({ error: 'Username already exists.' });
+        }
+        if (err?.name === 'ValidationError') {
+            return res.status(400).json({ error: publicErrorMessage(err) });
+        }
+        console.error('[INTERVIEWERS] Create error:', sanitizeError(err?.message, getGeminiKey()));
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
@@ -298,22 +795,24 @@ app.get('/api/interviews/active', async (req, res) => {
         const interviews = await Interview.find({ status: { $in: ['active', 'scheduled'] } })
             .populate('candidateId', 'username fullname email')
             .populate('interviewerId', 'username fullname');
-        const results = interviews.map(i => ({
-            id: i._id,
-            candidate_id: i.candidateId._id,
-            candidate_name: i.candidateId.username,
-            candidate_fullname: i.candidateId.fullname,
-            trust_score: i.trustScore,
-            status: i.status,
-            job_role: i.jobRole,
-            job_level: i.jobLevel,
-            scheduled_at: i.scheduledAt,
-            duration: i.duration,
-            interviewer_name: i.interviewerId?.fullname || ''
-        }));
+        const results = interviews
+            .filter(i => i.candidateId)
+            .map(i => ({
+                id: i._id,
+                candidate_id: i.candidateId._id,
+                candidate_name: i.candidateId.username,
+                candidate_fullname: i.candidateId.fullname,
+                trust_score: i.trustScore,
+                status: i.status,
+                job_role: i.jobRole,
+                job_level: i.jobLevel,
+                scheduled_at: i.scheduledAt,
+                duration: i.duration,
+                interviewer_name: i.interviewerId?.fullname || ''
+            }));
         res.json(results);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
@@ -323,13 +822,38 @@ app.post('/api/interviews', async (req, res) => {
         const {
             candidateId, interviewerId, jobRole, jobLevel, department, company,
             scheduledAt, duration, questionIds, notes
-        } = req.body;
+        } = req.body || {};
+
+        if (!isValidObjectId(candidateId)) {
+            return res.status(400).json({ error: 'A valid candidateId is required.' });
+        }
+        if (interviewerId !== undefined && interviewerId !== null && interviewerId !== '' && !isValidObjectId(interviewerId)) {
+            return res.status(400).json({ error: 'Invalid interviewerId.' });
+        }
+        if (jobLevel !== undefined && !JOB_LEVELS.includes(jobLevel)) {
+            return res.status(400).json({ error: `Invalid jobLevel. Allowed: ${JOB_LEVELS.join(', ')}` });
+        }
+        let parsedScheduledAt = new Date();
+        if (scheduledAt) {
+            parsedScheduledAt = new Date(scheduledAt);
+            if (Number.isNaN(parsedScheduledAt.getTime())) {
+                return res.status(400).json({ error: 'Invalid scheduledAt date.' });
+            }
+        }
+        const safeDuration = duration !== undefined ? Number(duration) : 90;
+        if (!Number.isFinite(safeDuration) || safeDuration <= 0) {
+            return res.status(400).json({ error: 'duration must be a positive number of minutes.' });
+        }
+        const safeQuestionIds = Array.isArray(questionIds) ? questionIds : [];
+        if (safeQuestionIds.some(id => !isValidObjectId(id))) {
+            return res.status(400).json({ error: 'All questionIds must be valid ObjectIds.' });
+        }
 
         // Check candidate exists
         const candidate = await User.findById(candidateId);
         if (!candidate) return res.status(404).json({ error: 'Candidate not found' });
 
-        // End any previous active interviews for this candidate
+        // Move any previous active interviews for this candidate back to scheduled
         await Interview.updateMany(
             { candidateId, status: 'active' },
             { status: 'scheduled' }
@@ -342,32 +866,36 @@ app.post('/api/interviews', async (req, res) => {
             jobLevel: jobLevel || 'mid',
             department: department || '',
             company: company || '',
-            scheduledAt: scheduledAt ? new Date(scheduledAt) : new Date(),
-            duration: duration || 90,
+            scheduledAt: parsedScheduledAt,
+            duration: safeDuration,
             status: 'scheduled',
             trustScore: 100,
-            questions: questionIds || [],
+            questions: safeQuestionIds,
             interviewerNotes: notes || ''
         });
 
         res.status(201).json(interview);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        if (err?.name === 'ValidationError' || err?.name === 'CastError') {
+            return res.status(400).json({ error: publicErrorMessage(err) });
+        }
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
 // Activate an interview (move from scheduled to active)
 app.post('/api/interviews/:id/activate', async (req, res) => {
     try {
+        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid interview id' });
         const interview = await Interview.findByIdAndUpdate(
             req.params.id,
             { status: 'active', startTime: new Date() },
-            { new: true }
+            { returnDocument: 'after' }
         );
         if (!interview) return res.status(404).json({ error: 'Interview not found' });
         res.json(interview);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
@@ -375,87 +903,108 @@ app.post('/api/interviews/:id/activate', async (req, res) => {
 // Terminate an interview directly from interviewer side
 app.post('/api/interviews/:id/terminate', async (req, res) => {
     try {
-        const { reason, decision } = req.body;
+        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid interview id' });
+        const { reason, decision } = req.body || {};
+        const safeDecision = decision && INTERVIEW_DECISIONS.includes(decision) ? decision : 'reject';
+        if (decision !== undefined && !INTERVIEW_DECISIONS.includes(decision)) {
+            return res.status(400).json({ error: `Invalid decision. Allowed: ${INTERVIEW_DECISIONS.filter(Boolean).join(', ')}` });
+        }
+        const safeReason = reason ? String(reason) : '';
         const now = new Date();
         const interview = await Interview.findById(req.params.id);
         if (!interview) return res.status(404).json({ error: 'Interview not found' });
 
-        const dur = interview.startTime ? Math.floor((now - interview.startTime) / 1000) : 0;
-        const noteAddition = reason ? `\n[Terminated by Interviewer: ${reason}]` : '\n[Terminated by Interviewer]';
+        const dur = interview.startTime ? Math.max(0, Math.floor((now - interview.startTime) / 1000)) : 0;
+        const noteAddition = safeReason ? `\n[Terminated by Interviewer: ${safeReason}]` : '\n[Terminated by Interviewer]';
 
         const updated = await Interview.findByIdAndUpdate(req.params.id, {
             status: 'terminated',
-            decision: decision || 'reject',
+            decision: safeDecision,
             endTime: now,
             actualDuration: dur,
             interviewerNotes: (interview.interviewerNotes || '') + noteAddition
-        }, { new: true });
+        }, { returnDocument: 'after', runValidators: true });
+
+        roomAnomalyHistory.delete(String(req.params.id));
 
         // Broadcast to candidate's terminal and dashboard
         proctorNamespace.to(String(req.params.id)).emit('interview_terminated', {
             roomId: String(req.params.id),
-            reason: reason || 'Session terminated by interviewer.',
-            decision: decision || 'reject',
+            reason: safeReason || 'Session terminated by interviewer.',
+            decision: safeDecision,
             timestamp: now
         });
 
-        console.log(`[PROCTOR] Interview ${req.params.id} terminated by interviewer. Reason: ${reason}`);
+        console.log(`[PROCTOR] Interview ${req.params.id} terminated by interviewer. Reason: ${safeReason}`);
         res.json({ success: true, interview: updated });
     } catch (err) {
         console.error('[TERMINATE] Error:', err.message);
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
 app.post('/api/interviews/:id/end', async (req, res) => {
     try {
-        const { codeAnswers, mcqAnswers } = req.body;
+        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid interview id' });
+        const { codeAnswers, mcqAnswers } = req.body || {};
         const now = new Date();
         const interview = await Interview.findById(req.params.id);
         if (!interview) return res.status(404).json({ error: 'Not found' });
 
-        const dur = interview.startTime ? Math.floor((now - interview.startTime) / 1000) : 0;
+        // Preserve 'terminated' status so a late auto-submit doesn't overwrite a termination verdict
+        if (interview.status === 'terminated') {
+            await Interview.findByIdAndUpdate(req.params.id, {
+                codeSubmissions: safeJsonStringify(codeAnswers) ?? interview.codeSubmissions,
+                mcqAnswers: safeJsonStringify(mcqAnswers) ?? interview.mcqAnswers
+            });
+            return res.json({ success: true, status: 'terminated' });
+        }
+
+        const dur = interview.startTime ? Math.max(0, Math.floor((now - interview.startTime) / 1000)) : 0;
         await Interview.findByIdAndUpdate(req.params.id, {
             status: 'completed',
-            codeSubmissions: codeAnswers ? JSON.stringify(codeAnswers) : null,
-            mcqAnswers: mcqAnswers ? JSON.stringify(mcqAnswers) : null,
+            codeSubmissions: safeJsonStringify(codeAnswers),
+            mcqAnswers: safeJsonStringify(mcqAnswers),
             endTime: now,
             actualDuration: dur
         });
+        roomAnomalyHistory.delete(String(req.params.id));
         res.json({ success: true });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
 // Ask or assign a question to an interview session
 const handleAssignQuestionToInterview = async (req, res) => {
     try {
-        const { questionId, title, description, type, difficulty, topic, starterCode, options, testCases } = req.body;
-        if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+        const { questionId, title, description, type, difficulty, topic, starterCode, options, testCases } = req.body || {};
+        if (!isValidObjectId(req.params.id)) {
             return res.status(400).json({ error: 'Invalid interview id.' });
         }
         const interview = await Interview.findById(req.params.id);
         if (!interview) return res.status(404).json({ error: 'Interview not found' });
 
         let question = null;
-        if (questionId && mongoose.Types.ObjectId.isValid(questionId)) {
+        if (questionId && isValidObjectId(questionId)) {
             question = await Question.findById(questionId);
         }
 
         if (!question) {
-            if (!title?.trim() || !description?.trim()) {
+            if (typeof title !== 'string' || !title.trim() || typeof description !== 'string' || !description.trim()) {
                 return res.status(400).json({ error: 'A question title and description are required.' });
             }
+            const safeType = type && QUESTION_TYPES.includes(type) ? type : 'coding';
+            const safeDifficulty = difficulty && QUESTION_DIFFICULTIES.includes(difficulty) ? difficulty : 'medium';
             question = await Question.create({
-                title,
-                description,
-                type: type || 'coding',
-                difficulty: difficulty || 'medium',
-                topic: topic || 'General',
-                starterCode: starterCode || (type === 'coding' ? '// Write your code solution here\n' : ''),
-                options: options || [],
-                testCases: testCases || [],
+                title: title.trim(),
+                description: description.trim(),
+                type: safeType,
+                difficulty: safeDifficulty,
+                topic: typeof topic === 'string' && topic.trim() ? topic.trim() : 'General',
+                starterCode: typeof starterCode === 'string' ? starterCode : (safeType === 'coding' ? '// Write your code solution here\n' : ''),
+                options: Array.isArray(options) ? options : [],
+                testCases: Array.isArray(testCases) ? testCases : [],
                 createdBy: interview.interviewerId
             });
         }
@@ -472,7 +1021,10 @@ const handleAssignQuestionToInterview = async (req, res) => {
 
         res.json({ success: true, question });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        if (err?.name === 'ValidationError') {
+            return res.status(400).json({ error: publicErrorMessage(err) });
+        }
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 };
 
@@ -482,35 +1034,57 @@ app.post('/api/interviews/:id/assign-question', handleAssignQuestionToInterview)
 // Update interviewer notes / rating / decision
 app.patch('/api/interviews/:id/notes', async (req, res) => {
     try {
-        const { interviewerNotes, interviewerRating, decision } = req.body;
-        await Interview.findByIdAndUpdate(req.params.id, {
-            ...(interviewerNotes !== undefined && { interviewerNotes }),
-            ...(interviewerRating !== undefined && { interviewerRating }),
-            ...(decision && { decision })
-        });
+        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid interview id' });
+        const { interviewerNotes, interviewerRating, decision } = req.body || {};
+        if (decision !== undefined && !INTERVIEW_DECISIONS.includes(decision)) {
+            return res.status(400).json({ error: `Invalid decision. Allowed: ${INTERVIEW_DECISIONS.filter(Boolean).join(', ')}` });
+        }
+        const update = {};
+        if (interviewerNotes !== undefined) update.interviewerNotes = String(interviewerNotes ?? '');
+        if (interviewerRating !== undefined) {
+            if (interviewerRating === null || interviewerRating === '') {
+                update.interviewerRating = null;
+            } else {
+                const r = Number(interviewerRating);
+                if (!Number.isFinite(r) || r < 1 || r > 5) {
+                    return res.status(400).json({ error: 'interviewerRating must be between 1 and 5.' });
+                }
+                update.interviewerRating = r;
+            }
+        }
+        if (decision !== undefined) update.decision = decision;
+
+        const updated = await Interview.findByIdAndUpdate(req.params.id, update, { returnDocument: 'after', runValidators: true });
+        if (!updated) return res.status(404).json({ error: 'Interview not found' });
         res.json({ success: true });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
 // Save AI evaluation results
 app.patch('/api/interviews/:id/ai-eval', async (req, res) => {
     try {
-        const { aiEvaluation, aiOverallScore, aiSummary } = req.body;
-        await Interview.findByIdAndUpdate(req.params.id, {
-            aiEvaluation: JSON.stringify(aiEvaluation),
-            aiOverallScore, aiSummary
-        });
+        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid interview id' });
+        const { aiEvaluation, aiOverallScore, aiSummary } = req.body || {};
+        const update = {};
+        if (aiEvaluation !== undefined) update.aiEvaluation = safeJsonStringify(aiEvaluation);
+        if (aiOverallScore !== undefined) {
+            update.aiOverallScore = aiOverallScore === null ? null : clampNumber(aiOverallScore, 0, 100, null);
+        }
+        if (aiSummary !== undefined) update.aiSummary = String(aiSummary ?? '');
+        const updated = await Interview.findByIdAndUpdate(req.params.id, update, { returnDocument: 'after', runValidators: true });
+        if (!updated) return res.status(404).json({ error: 'Interview not found' });
         res.json({ success: true });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
 // Get logs for an interview
 app.get('/api/interviews/:id/logs', async (req, res) => {
     try {
+        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid interview id' });
         const logs = await Log.find({ interviewId: req.params.id }).sort({ timestamp: -1 }).limit(100);
         res.json(logs.map(l => ({
             id: l._id, interview_id: l.interviewId,
@@ -518,7 +1092,7 @@ app.get('/api/interviews/:id/logs', async (req, res) => {
             severity: l.severity, confidence: l.confidence, details: l.details
         })));
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
@@ -538,13 +1112,14 @@ app.get('/api/incidents', async (req, res) => {
             details: l.details
         })));
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
 // Get interview details with questions
 app.get('/api/interviews/:id', async (req, res) => {
     try {
+        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid interview id' });
         const interview = await Interview.findById(req.params.id)
             .populate('candidateId', 'username fullname email')
             .populate('interviewerId', 'username fullname company')
@@ -552,14 +1127,15 @@ app.get('/api/interviews/:id', async (req, res) => {
         if (!interview) return res.status(404).json({ error: 'Not found' });
         res.json(interview);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
 // Post warning to candidate
 app.post('/api/interviews/:id/warning', async (req, res) => {
     try {
-        const { message, warningType } = req.body;
+        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid interview id' });
+        const { message, warningType } = req.body || {};
         const interview = await Interview.findById(req.params.id);
         if (!interview) return res.status(404).json({ error: 'Interview not found' });
 
@@ -573,67 +1149,71 @@ app.post('/api/interviews/:id/warning', async (req, res) => {
 
         const alertData = {
             roomId: String(interview._id),
-            event: 'PROCTOR_WARNING',
+            event: warningType || 'PROCTOR_WARNING',
             severity: 'medium',
             details: message || 'Proctor warning issued',
             message: message || 'Proctor warning issued',
             timestamp: log.timestamp,
-            logId: log._id
+            logId: log._id,
+            candidateId: interview.candidateId
         };
 
-        if (typeof proctorNamespace !== 'undefined') {
-            proctorNamespace.to(String(interview._id)).emit('candidate_warning', alertData);
-            proctorNamespace.to(String(interview._id)).emit('proctor_alert', alertData);
-            proctorNamespace.emit('global_proctor_alert', alertData);
-        }
+        proctorNamespace.to(String(interview._id)).emit('candidate_warning', alertData);
+        proctorNamespace.to(String(interview._id)).emit('proctor_alert', alertData);
+        proctorNamespace.emit('global_proctor_alert', alertData);
 
         res.json({ success: true, log });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
 // Flag incident manually
 app.post('/api/interviews/:id/incident', async (req, res) => {
     try {
-        const { tag, severity = 'medium', details, penalty = 5 } = req.body;
+        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid interview id' });
+        const { tag, severity = 'medium', details, penalty = 5 } = req.body || {};
+        const safePenalty = clampPenalty(penalty, 5);
+        const safeTag = typeof tag === 'string' && tag.trim() ? tag.trim() : 'MANUAL_FLAG';
+        const safeSeverity = LOG_SEVERITIES.includes(severity) ? severity : 'medium';
+        const safeDetails = typeof details === 'string' && details.trim() ? details.trim() : null;
         const interview = await Interview.findById(req.params.id);
         if (!interview) return res.status(404).json({ error: 'Interview not found' });
 
         const log = await Log.create({
             interviewId: interview._id,
-            anomalyType: tag || 'MANUAL_FLAG',
-            severity: severity,
+            anomalyType: safeTag,
+            severity: safeSeverity,
             confidence: 1.0,
-            details: details || `Manual incident flag: ${tag}`
+            details: safeDetails || `Manual incident flag: ${safeTag}`
         });
 
-        const updatedScore = Math.max(0, (interview.trustScore || 100) - Number(penalty));
-        await Interview.findByIdAndUpdate(interview._id, { trustScore: updatedScore });
+        const updatedInterview = await applyTrustPenalty(interview._id, safePenalty);
+        const updatedScore = updatedInterview ? updatedInterview.trustScore : Math.max(0, (interview.trustScore ?? 100) - safePenalty);
 
         const alertData = {
             roomId: String(interview._id),
-            event: tag || 'MANUAL_FLAG',
-            severity: severity,
+            event: safeTag,
+            severity: log.severity,
             confidence: 1.0,
-            details: details || `Flagged: ${tag}`,
+            details: safeDetails || `Flagged: ${safeTag}`,
             timestamp: log.timestamp,
             logId: log._id,
-            penalty
+            penalty: safePenalty,
+            candidateId: interview.candidateId,
+            trustScore: updatedScore
         };
 
-        if (typeof proctorNamespace !== 'undefined') {
-            proctorNamespace.to(String(interview._id)).emit('proctor_alert', alertData);
-            proctorNamespace.to(String(interview._id)).emit('score_update', {
-                roomId: String(interview._id),
-                score: updatedScore
-            });
-            proctorNamespace.emit('global_proctor_alert', alertData);
-        }
+        proctorNamespace.to(String(interview._id)).emit('proctor_alert', alertData);
+        proctorNamespace.to(String(interview._id)).emit('score_update', {
+            roomId: String(interview._id),
+            score: updatedScore
+        });
+        proctorNamespace.emit('global_proctor_alert', alertData);
 
         res.json({ success: true, log, updatedScore });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
@@ -645,54 +1225,108 @@ app.get('/api/questions', async (req, res) => {
         const filter = {};
         if (type) filter.type = type;
         if (difficulty) filter.difficulty = difficulty;
-        if (topic) filter.topic = new RegExp(topic, 'i');
-        if (search) filter.$or = [
-            { title: new RegExp(search, 'i') },
-            { description: new RegExp(search, 'i') },
-            { tags: { $in: [new RegExp(search, 'i')] } }
-        ];
+        if (topic) filter.topic = new RegExp(escapeRegex(topic), 'i');
+        if (search) {
+            const safeSearch = new RegExp(escapeRegex(search), 'i');
+            filter.$or = [
+                { title: safeSearch },
+                { description: safeSearch },
+                { tags: { $in: [safeSearch] } }
+            ];
+        }
         const questions = await Question.find(filter).sort({ createdAt: -1 });
         res.json(questions);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
+function pickQuestionFields(body = {}, { requireCore = false } = {}) {
+    const { title, description, type, difficulty, topic, language, starterCode, solutionCode, testCases, options, timeLimit, tags, company, createdBy } = body || {};
+    const fields = {};
+    if (title !== undefined) fields.title = typeof title === 'string' ? title.trim() : '';
+    if (description !== undefined) fields.description = typeof description === 'string' ? description.trim() : '';
+    if (type !== undefined) fields.type = type;
+    if (difficulty !== undefined) fields.difficulty = difficulty;
+    if (topic !== undefined) fields.topic = typeof topic === 'string' ? topic.trim() : 'General';
+    if (language !== undefined) fields.language = typeof language === 'string' ? language.trim() : 'javascript';
+    if (starterCode !== undefined) fields.starterCode = typeof starterCode === 'string' ? starterCode : '';
+    if (solutionCode !== undefined) fields.solutionCode = typeof solutionCode === 'string' ? solutionCode : '';
+    if (testCases !== undefined && Array.isArray(testCases)) fields.testCases = testCases;
+    if (options !== undefined && Array.isArray(options)) fields.options = options;
+    if (timeLimit !== undefined) fields.timeLimit = clampNumber(timeLimit, 1, 240, 30);
+    if (tags !== undefined && Array.isArray(tags)) fields.tags = tags.map(String);
+    if (company !== undefined) fields.company = typeof company === 'string' ? company.trim() : '';
+    if (createdBy !== undefined && isValidObjectId(createdBy)) fields.createdBy = createdBy;
+    if (requireCore && (!fields.title || !fields.description)) {
+        return { error: 'Question title and description are required.' };
+    }
+    if (fields.type !== undefined && !QUESTION_TYPES.includes(fields.type)) {
+        return { error: `Invalid question type. Allowed: ${QUESTION_TYPES.join(', ')}` };
+    }
+    if (fields.difficulty !== undefined && !QUESTION_DIFFICULTIES.includes(fields.difficulty)) {
+        return { error: `Invalid difficulty. Allowed: ${QUESTION_DIFFICULTIES.join(', ')}` };
+    }
+    return { fields };
+}
+
 app.post('/api/questions', async (req, res) => {
     try {
-        const q = await Question.create(req.body);
+        const { fields, error } = pickQuestionFields(req.body, { requireCore: true });
+        if (error) return res.status(400).json({ error });
+        const q = await Question.create(fields);
         res.status(201).json(q);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        if (err?.name === 'ValidationError' || err?.name === 'CastError') {
+            return res.status(400).json({ error: publicErrorMessage(err) });
+        }
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
 app.put('/api/questions/:id', async (req, res) => {
     try {
-        const q = await Question.findByIdAndUpdate(req.params.id, req.body, { new: true });
+        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid question id' });
+        const { fields, error } = pickQuestionFields(req.body, { requireCore: false });
+        if (error) return res.status(400).json({ error });
+        if (fields.title !== undefined && !fields.title) return res.status(400).json({ error: 'Question title cannot be empty.' });
+        if (fields.description !== undefined && !fields.description) return res.status(400).json({ error: 'Question description cannot be empty.' });
+        const q = await Question.findByIdAndUpdate(req.params.id, fields, { returnDocument: 'after', runValidators: true });
+        if (!q) return res.status(404).json({ error: 'Question not found' });
         res.json(q);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        if (err?.name === 'ValidationError' || err?.name === 'CastError') {
+            return res.status(400).json({ error: publicErrorMessage(err) });
+        }
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
 app.delete('/api/questions/:id', async (req, res) => {
     try {
-        await Question.findByIdAndDelete(req.params.id);
+        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid question id' });
+        const q = await Question.findByIdAndDelete(req.params.id);
+        if (!q) return res.status(404).json({ error: 'Question not found' });
+        await Interview.updateMany({ questions: req.params.id }, { $pull: { questions: req.params.id } });
         res.json({ success: true });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
 // Assign questions to an interview
 app.post('/api/interviews/:id/questions', async (req, res) => {
     try {
-        const { questionIds } = req.body;
-        await Interview.findByIdAndUpdate(req.params.id, { questions: questionIds });
+        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid interview id' });
+        const { questionIds } = req.body || {};
+        if (!Array.isArray(questionIds) || questionIds.some(id => !isValidObjectId(id))) {
+            return res.status(400).json({ error: 'questionIds must be an array of valid ObjectIds.' });
+        }
+        const updated = await Interview.findByIdAndUpdate(req.params.id, { questions: questionIds }, { returnDocument: 'after' });
+        if (!updated) return res.status(404).json({ error: 'Interview not found' });
         res.json({ success: true });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
@@ -700,12 +1334,13 @@ app.post('/api/interviews/:id/questions', async (req, res) => {
 
 app.get('/api/interviews/:id/chat', async (req, res) => {
     try {
+        if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid interview id' });
         const messages = await Chat.find({ interviewId: req.params.id })
             .populate('senderId', 'username fullname role')
             .sort({ timestamp: 1 });
         res.json(messages);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
@@ -718,39 +1353,44 @@ app.get('/api/reports', async (req, res) => {
             .populate('interviewerId', 'username fullname')
             .populate('questions')
             .sort({ date: -1 });
-        const results = [];
-        for (const i of interviews) {
-            if (!i.candidateId) continue;
-            const anomalyCount = await Log.countDocuments({ interviewId: i._id });
-            results.push({
-                interviewId: i._id,
-                candidateId: i.candidateId._id,
-                name: i.candidateId.username,
-                fullname: i.candidateId.fullname,
-                email: i.candidateId.email,
-                interviewerName: i.interviewerId?.fullname || 'Unknown',
-                trustScore: i.trustScore,
-                aiOverallScore: i.aiOverallScore,
-                aiSummary: i.aiSummary,
-                aiEvaluation: i.aiEvaluation,
-                codeSubmissions: i.codeSubmissions,
-                questions: i.questions,
-                anomalies: anomalyCount,
-                status: i.status,
-                decision: i.decision,
-                interviewerRating: i.interviewerRating,
-                interviewerNotes: i.interviewerNotes,
-                jobRole: i.jobRole,
-                jobLevel: i.jobLevel,
-                date: i.date,
-                scheduledAt: i.scheduledAt,
-                duration: i.duration,
-                actualDuration: i.actualDuration
-            });
-        }
+        const validInterviews = interviews.filter(i => i.candidateId);
+        const interviewIds = validInterviews.map(i => i._id);
+        const logCounts = interviewIds.length > 0
+            ? await Log.aggregate([
+                { $match: { interviewId: { $in: interviewIds } } },
+                { $group: { _id: '$interviewId', count: { $sum: 1 } } }
+            ])
+            : [];
+        const countMap = new Map(logCounts.map(row => [String(row._id), row.count]));
+
+        const results = validInterviews.map(i => ({
+            interviewId: i._id,
+            candidateId: i.candidateId._id,
+            name: i.candidateId.username,
+            fullname: i.candidateId.fullname,
+            email: i.candidateId.email,
+            interviewerName: i.interviewerId?.fullname || 'Unknown',
+            trustScore: i.trustScore,
+            aiOverallScore: i.aiOverallScore,
+            aiSummary: i.aiSummary,
+            aiEvaluation: i.aiEvaluation,
+            codeSubmissions: i.codeSubmissions,
+            questions: i.questions,
+            anomalies: countMap.get(String(i._id)) || 0,
+            status: i.status,
+            decision: i.decision,
+            interviewerRating: i.interviewerRating,
+            interviewerNotes: i.interviewerNotes,
+            jobRole: i.jobRole,
+            jobLevel: i.jobLevel,
+            date: i.date,
+            scheduledAt: i.scheduledAt,
+            duration: i.duration,
+            actualDuration: i.actualDuration
+        }));
         res.json(results);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
@@ -792,15 +1432,18 @@ app.get('/api/analytics/stats', async (req, res) => {
             hireCount, rejectCount, trend
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: publicErrorMessage(err) });
     }
 });
 
 // ── Code Execution Proxy (Judge0) ────────────────────────────────────────────
 
-app.post('/api/run-code', async (req, res) => {
+app.post('/api/run-code', aiRateLimiter, async (req, res) => {
     try {
-        const { code, language, stdin } = req.body;
+        const { code, language, stdin } = req.body || {};
+        if (typeof code !== 'string' || !code.trim()) {
+            return res.status(400).json({ error: 'Code is required.' });
+        }
         const JUDGE0_KEY = configuredSecret('JUDGE0_API_KEY');
 
         // Language ID mapping (Judge0 CE)
@@ -817,7 +1460,8 @@ app.post('/api/run-code', async (req, res) => {
             'csharp': 51
         };
 
-        const languageId = langMap[language] || 63;
+        const normalizedLang = String(language || 'javascript').trim().toLowerCase();
+        const languageId = langMap[normalizedLang] || 63;
 
         if (!JUDGE0_KEY) {
             const GEMINI_KEY = getGeminiKey();
@@ -844,7 +1488,7 @@ Response Structure:
   "memory": 2048
 }
 
-Language: ${language}
+Language: ${normalizedLang}
 Stdin: ${stdin || ''}
 Code:
 ${code}`;
@@ -857,24 +1501,29 @@ ${code}`;
                             body: JSON.stringify({
                                 contents: [{ parts: [{ text: prompt }] }],
                                 generationConfig: { responseMimeType: 'application/json' }
-                            })
+                            }),
+                            signal: AbortSignal.timeout(15000)
                         }
                     );
 
-                    const geminiData = await geminiRes.json();
-                    const text = geminiData.candidates?.[0]?.content?.parts?.[0]?.text;
-                    if (text) {
-                        const parsed = JSON.parse(cleanJsonText(text));
-                        return res.json(parsed);
+                    if (geminiRes.ok) {
+                        const geminiData = await geminiRes.json().catch(() => ({}));
+                        const text = geminiData.candidates?.[0]?.content?.parts?.[0]?.text;
+                        if (text) {
+                            const parsed = JSON.parse(cleanJsonText(text));
+                            if (parsed && typeof parsed === 'object') {
+                                return res.json(parsed);
+                            }
+                        }
                     }
                 } catch (geminiErr) {
-                    console.error('Gemini code execution simulation failed:', sanitizeError(geminiErr?.message || geminiErr, GEMINI_KEY));
+                    console.error('Gemini code execution simulation failed:', sanitizeError(geminiErr?.message || String(geminiErr), GEMINI_KEY));
                 }
             }
 
-            // Mock mode — return a helpful message
+            // Service unavailable — return calm, generic user message without env/provider details
             return res.status(503).json({
-                error: 'Code execution is not configured. Add JUDGE0_API_KEY to backend/.env.'
+                error: 'Code execution service is currently unavailable. Please try again later.'
             });
         }
 
@@ -891,34 +1540,39 @@ ${code}`;
                 stdin: stdin || '',
                 cpu_time_limit: 5,
                 memory_limit: 128000
-            })
+            }),
+            signal: AbortSignal.timeout(15000)
         });
 
-        const result = await submitRes.json();
+        const result = await submitRes.json().catch(() => ({}));
         if (!submitRes.ok) {
-            return res.status(submitRes.status).json({
-                error: result?.message || 'Judge0 code execution failed'
+            console.warn('[RUN-CODE] Upstream error:', sanitizeError(result?.message || 'Execution failed', JUDGE0_KEY));
+            return res.status(submitRes.status >= 500 ? 503 : 400).json({
+                error: 'Unable to execute code right now. Please try again.'
             });
         }
         res.json(result);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        console.error('[RUN-CODE] Error:', sanitizeError(err?.message, configuredSecret('JUDGE0_API_KEY')));
+        res.status(500).json({ error: 'Unable to execute code right now. Please try again.' });
     }
 });
 
 // ── AI Evaluation (Hybrid: Gemini 2.5 Flash if key present, Smart Synthesis Engine fallback) ──
 
-app.post('/api/ai/evaluate', async (req, res) => {
+app.post('/api/ai/evaluate', aiRateLimiter, async (req, res) => {
     try {
-        const { interviewId, submissions = [], questions = [] } = req.body;
+        const { interviewId, submissions = [], questions = [] } = req.body || {};
         const GEMINI_KEY = getGeminiKey();
+        const safeQuestions = Array.isArray(questions) ? questions : [];
+        const safeSubmissions = Array.isArray(submissions) || (submissions && typeof submissions === 'object') ? submissions : [];
 
         let interview = null;
         let candidateName = 'Candidate';
         let jobRole = 'Software Engineer';
         let trustScore = 100;
 
-        if (interviewId) {
+        if (interviewId && isValidObjectId(interviewId)) {
             try {
                 interview = await Interview.findById(interviewId).populate('candidateId', 'username fullname');
                 if (interview) {
@@ -942,12 +1596,12 @@ Role: ${jobRole}
 Session Integrity Score: ${trustScore}%
 
 Questions and Submissions:
-${questions.map((q, i) => `
-Question ${i+1}: ${q.title} (${q.difficulty}, ${q.topic})
-Description: ${q.description}
+${safeQuestions.map((q, i) => `
+Question ${i+1}: ${q?.title || `Question ${i+1}`} (${q?.difficulty || 'medium'}, ${q?.topic || 'General'})
+Description: ${q?.description || ''}
 Candidate's Answer: 
 \`\`\`
-${submissions[i] || '(No answer provided)'}
+${Array.isArray(safeSubmissions) ? (safeSubmissions[i] || '(No answer provided)') : (safeSubmissions[q?._id || q?.id || i] || '(No answer provided)')}
 \`\`\`
 `).join('\n---\n')}
 
@@ -981,19 +1635,23 @@ Return a JSON object with this exact structure:
                         body: JSON.stringify({
                             contents: [{ parts: [{ text: prompt }] }],
                             generationConfig: { responseMimeType: 'application/json' }
-                        })
+                        }),
+                        signal: AbortSignal.timeout(20000)
                     }
                 );
 
-                const geminiData = await geminiRes.json();
+                const geminiData = await geminiRes.json().catch(() => ({}));
                 if (geminiRes.ok) {
                     const text = geminiData.candidates?.[0]?.content?.parts?.[0]?.text;
                     if (text) {
-                        evaluation = JSON.parse(text);
-                        evaluation.source = 'gemini';
+                        const parsed = JSON.parse(cleanJsonText(text));
+                        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                            evaluation = parsed;
+                            evaluation.source = 'gemini';
+                        }
                     }
                 } else {
-                    console.warn('[AI-EVALUATE] Gemini API error, activating Smart Evaluation Engine fallback:', geminiData.error?.message);
+                    console.warn('[AI-EVALUATE] Gemini API error, activating Smart Evaluation Engine fallback:', sanitizeError(geminiData.error?.message, GEMINI_KEY));
                 }
             } catch (geminiErr) {
                 console.warn('[AI-EVALUATE] Gemini request failed, activating Smart Evaluation Engine fallback:', sanitizeError(geminiErr?.message, GEMINI_KEY));
@@ -1004,16 +1662,16 @@ Return a JSON object with this exact structure:
         if (!evaluation) {
             evaluation = generateSmartEvaluation({
                 interviewId,
-                submissions,
-                questions,
+                submissions: safeSubmissions,
+                questions: safeQuestions,
                 candidateName,
                 jobRole,
                 trustScore
             });
         }
 
-        // Save evaluation to DB
-        if (interviewId) {
+        // Save evaluation to DB (only when interviewId is a valid ObjectId)
+        if (interviewId && isValidObjectId(interviewId)) {
             await Interview.findByIdAndUpdate(interviewId, {
                 aiEvaluation: JSON.stringify(evaluation.perQuestion),
                 aiOverallScore: evaluation.overallScore,
@@ -1023,21 +1681,22 @@ Return a JSON object with this exact structure:
 
         res.json({ success: true, source: evaluation.source || 'smart_synthesis_engine', evaluation });
     } catch (err) {
-        const sanitized = sanitizeError(err.message, configuredSecret('GEMINI_API_KEY'));
+        const sanitized = sanitizeError(err?.message, getGeminiKey());
         console.error('[AI-EVALUATE] Error:', sanitized);
-        res.status(500).json({ error: sanitized });
+        res.status(500).json({ error: 'Unable to complete the evaluation right now. Please try again.' });
     }
 });
 
-// AI Question Generator (Hybrid: Gemini LLM if key is present, Smart Synthesis Engine fallback)
-app.post('/api/ai/generate-questions', async (req, res) => {
+// AI Question Generator (Hybrid: live AI if configured, built-in standard engine fallback)
+app.post('/api/ai/generate-questions', aiRateLimiter, async (req, res) => {
     const { jobRole = 'Software Engineer', jobLevel = 'senior', topics = ['Algorithms', 'System Design'], count = 3 } = req.body || {};
+    const safeCount = Math.floor(clampNumber(count, 1, 10, 3));
     const GEMINI_KEY = getGeminiKey();
 
     // 1. If Gemini key is configured, attempt live Google Gemini generation
     if (GEMINI_KEY) {
         try {
-            const prompt = `Generate ${count} technical interview questions for a ${jobLevel}-level ${jobRole} position.
+            const prompt = `Generate ${safeCount} technical interview questions for a ${jobLevel}-level ${jobRole} position.
 Focus topics: ${Array.isArray(topics) ? topics.join(', ') : topics}.
 
 Return a JSON array where each item has:
@@ -1059,19 +1718,22 @@ Return a JSON array where each item has:
                     body: JSON.stringify({
                         contents: [{ parts: [{ text: prompt }] }],
                         generationConfig: { responseMimeType: 'application/json' }
-                    })
+                    }),
+                    signal: AbortSignal.timeout(20000)
                 }
             );
 
-            const geminiData = await geminiRes.json();
+            const geminiData = await geminiRes.json().catch(() => ({}));
             if (geminiRes.ok) {
                 const text = geminiData.candidates?.[0]?.content?.parts?.[0]?.text;
                 if (text) {
-                    const questions = JSON.parse(text);
-                    return res.json({ success: true, source: 'gemini', questions });
+                    const questions = JSON.parse(cleanJsonText(text));
+                    if (Array.isArray(questions)) {
+                        return res.json({ success: true, source: 'gemini', questions });
+                    }
                 }
             } else {
-                console.warn('[AI-GENERATE] Gemini API returned error, activating Smart Question Engine fallback:', geminiData.error?.message);
+                console.warn('[AI-GENERATE] Gemini API returned error, activating Smart Question Engine fallback:', sanitizeError(geminiData.error?.message, GEMINI_KEY));
             }
         } catch (err) {
             console.warn('[AI-GENERATE] Gemini request failed, activating Smart Question Engine fallback:', sanitizeError(err.message, GEMINI_KEY));
@@ -1080,7 +1742,7 @@ Return a JSON array where each item has:
 
     // 2. Built-in Smart Synthesis Generator (Zero setup / Instant fallback)
     try {
-        const questions = generateSmartQuestions({ jobRole, jobLevel, topics, count });
+        const questions = generateSmartQuestions({ jobRole, jobLevel, topics, count: safeCount });
         return res.json({
             success: true,
             source: 'smart_synthesis_engine',
@@ -1093,7 +1755,7 @@ Return a JSON array where each item has:
 });
 
 // AI Interview Co-Pilot (get follow-up questions)
-app.post('/api/ai/suggest-followup', async (req, res) => {
+app.post('/api/ai/suggest-followup', aiRateLimiter, async (req, res) => {
     try {
         const { question = 'Technical coding problem', candidateAnswer = '', jobRole = 'Software Engineer' } = req.body || {};
         const GEMINI_KEY = getGeminiKey();
@@ -1116,20 +1778,23 @@ Based on their answer, suggest 3 sharp follow-up questions to probe deeper. Retu
                         body: JSON.stringify({
                             contents: [{ parts: [{ text: prompt }] }],
                             generationConfig: { responseMimeType: 'application/json' }
-                        })
+                        }),
+                        signal: AbortSignal.timeout(20000)
                     }
                 );
 
-                const geminiData = await geminiRes.json();
+                const geminiData = await geminiRes.json().catch(() => ({}));
                 if (geminiRes.ok) {
                     const text = geminiData.candidates?.[0]?.content?.parts?.[0]?.text;
                     if (text) {
-                        const suggestions = JSON.parse(text);
-                        return res.json({ success: true, source: 'gemini', suggestions });
+                        const suggestions = JSON.parse(cleanJsonText(text));
+                        if (Array.isArray(suggestions)) {
+                            return res.json({ success: true, source: 'gemini', suggestions });
+                        }
                     }
                 }
             } catch (gemErr) {
-                console.warn('[AI-FOLLOWUP] Gemini error, using smart synthesis fallback:', gemErr?.message);
+                console.warn('[AI-FOLLOWUP] Gemini error, using smart synthesis fallback:', sanitizeError(gemErr?.message, GEMINI_KEY));
             }
         }
 
@@ -1160,26 +1825,25 @@ Based on their answer, suggest 3 sharp follow-up questions to probe deeper. Retu
 
 // ── Gemini Secure Server-Side Proxy & Status Routes ──────────────────────────
 
-// Status route: returns masked key and configuration state for admin/interviewer dashboard
+// Status route: returns clean public availability status with no key fragments or internal details
 const handleAiStatus = (req, res) => {
     const key = getGeminiKey();
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
-        configured: Boolean(key),
-        provider: 'Google Gemini',
-        model: 'gemini-2.5-flash',
-        maskedKey: maskSecret(key)
+        aiEnabled: Boolean(key),
+        mode: key ? 'live' : 'standard'
     });
 };
 app.get('/api/ai/status', handleAiStatus);
 app.get('/api/gemini/status', handleAiStatus);
 
-// Server-side proxy: executes arbitrary Gemini requests securely without leaking client keys
+// Authenticated server-side proxy: executes AI requests without exposing credentials or internals
 const handleGeminiProxy = async (req, res) => {
     const GEMINI_KEY = getGeminiKey();
     if (!GEMINI_KEY) {
         return res.status(503).json({
             success: false,
-            error: 'Gemini AI API key not configured on server. Add GEMINI_API_KEY to backend/.env or Render environment variables'
+            error: 'AI assistant service is currently unavailable.'
         });
     }
 
@@ -1193,14 +1857,14 @@ const handleGeminiProxy = async (req, res) => {
         } = req.body || {};
 
         let payloadContents = contents;
-        if (!payloadContents && prompt) {
-            payloadContents = [{ parts: [{ text: String(prompt) }] }];
+        if (!payloadContents && typeof prompt === 'string' && prompt.trim()) {
+            payloadContents = [{ parts: [{ text: prompt }] }];
         }
 
-        if (!payloadContents || !Array.isArray(payloadContents)) {
+        if (!payloadContents || !Array.isArray(payloadContents) || payloadContents.length === 0) {
             return res.status(400).json({
                 success: false,
-                error: 'Invalid request body. Expected "prompt" string or "contents" array.'
+                error: 'Please provide a valid prompt to continue.'
             });
         }
 
@@ -1221,32 +1885,32 @@ const handleGeminiProxy = async (req, res) => {
             {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(requestPayload)
+                body: JSON.stringify(requestPayload),
+                signal: AbortSignal.timeout(20000)
             }
         );
 
-        const geminiData = await geminiRes.json();
+        const geminiData = await geminiRes.json().catch(() => ({}));
         if (!geminiRes.ok) {
-            const rawMsg = geminiData.error?.message || 'Gemini proxy request failed';
-            throw new Error(sanitizeError(rawMsg, GEMINI_KEY));
+            const rawMsg = geminiData.error?.message || 'AI proxy request failed';
+            console.warn('[AI-PROXY] Upstream error:', sanitizeError(rawMsg, GEMINI_KEY));
+            return res.status(502).json({ success: false, error: 'Unable to complete the request right now. Please try again.' });
         }
 
         const candidateText = geminiData.candidates?.[0]?.content?.parts?.[0]?.text || '';
         res.json({
             success: true,
-            model: safeModel,
-            text: candidateText,
-            raw: geminiData
+            text: candidateText
         });
     } catch (err) {
-        const sanitized = sanitizeError(err.message, GEMINI_KEY);
+        const sanitized = sanitizeError(err?.message, GEMINI_KEY);
         console.error('[AI-PROXY] Error:', sanitized);
-        res.status(500).json({ success: false, error: sanitized });
+        res.status(500).json({ success: false, error: 'Unable to complete the request right now. Please try again.' });
     }
 };
 
-app.post('/api/ai/proxy', handleGeminiProxy);
-app.post('/api/gemini', handleGeminiProxy);
+app.post('/api/ai/proxy', aiRateLimiter, requireAuth, handleGeminiProxy);
+app.post('/api/gemini', aiRateLimiter, requireAuth, handleGeminiProxy);
 
 // ─── WebSocket Namespaces ─────────────────────────────────────────────────────
 
@@ -1264,15 +1928,26 @@ signalingNamespace.on('connection', (socket) => {
         socket.to(normalizedRoomId).emit('user_joined', socket.id);
         console.log(`[SIGNAL] ${socket.id} joined room ${normalizedRoomId}`);
     });
-    socket.on('offer', (data) => socket.to(String(data.roomId)).emit('offer', data));
-    socket.on('answer', (data) => socket.to(String(data.roomId)).emit('answer', data));
-    socket.on('ice_candidate', (data) => socket.to(String(data.roomId)).emit('ice_candidate', data));
+    socket.on('offer', (data) => {
+        if (!data?.roomId) return;
+        socket.to(String(data.roomId)).emit('offer', data);
+    });
+    socket.on('answer', (data) => {
+        if (!data?.roomId) return;
+        socket.to(String(data.roomId)).emit('answer', data);
+    });
+    socket.on('ice_candidate', (data) => {
+        if (!data?.roomId) return;
+        socket.to(String(data.roomId)).emit('ice_candidate', data);
+    });
     // Fail-safe video relay over Socket.IO (for networks where UDP WebRTC is restricted)
-    socket.on('relay_frame', (data) => {
-        if (data && data.roomId) {
+    const handleRelayFrame = (data) => {
+        if (data?.roomId) {
             socket.to(String(data.roomId)).emit('remote_frame', data);
         }
-    });
+    };
+    socket.on('relay_frame', handleRelayFrame);
+    socket.on('video_frame', handleRelayFrame);
     socket.on('call_action', (data) => {
         if (data && data.roomId) {
             socket.to(String(data.roomId)).emit('call_action', data);
@@ -1287,6 +1962,13 @@ signalingNamespace.on('connection', (socket) => {
             interviewerName: data.interviewerName || 'The interviewer'
         });
     });
+    socket.on('disconnecting', () => {
+        for (const room of socket.rooms) {
+            if (room !== socket.id) {
+                socket.to(room).emit('user_left', socket.id);
+            }
+        }
+    });
     socket.on('disconnect', () => console.log('[SIGNAL] Disconnected:', socket.id));
 });
 
@@ -1296,8 +1978,10 @@ proctorNamespace.on('connection', (socket) => {
     console.log('[PROCTOR] Connected:', socket.id);
 
     socket.on('join_room', (roomId) => {
-        socket.join(String(roomId));
-        console.log(`[PROCTOR] ${socket.id} joined room ${roomId}`);
+        const normalizedRoomId = String(roomId || '').trim();
+        if (!normalizedRoomId) return;
+        socket.join(normalizedRoomId);
+        console.log(`[PROCTOR] ${socket.id} joined room ${normalizedRoomId}`);
     });
 
     socket.on('interviewer_started', (data) => {
@@ -1311,27 +1995,32 @@ proctorNamespace.on('connection', (socket) => {
 
     socket.on('terminate_interview', async (data) => {
         try {
-            const { roomId, reason, decision } = data;
+            const { roomId, reason, decision } = data || {};
+            if (!roomId || !isValidObjectId(roomId)) return;
+            const safeDecision = decision && INTERVIEW_DECISIONS.includes(decision) ? decision : 'reject';
+            const safeReason = reason ? String(reason) : '';
             const now = new Date();
             const interview = await Interview.findById(roomId);
             if (!interview) return;
 
-            const dur = interview.startTime ? Math.floor((now - interview.startTime) / 1000) : 0;
-            const noteAddition = reason ? `\n[Terminated by Interviewer: ${reason}]` : '\n[Terminated by Interviewer]';
+            const dur = interview.startTime ? Math.max(0, Math.floor((now - interview.startTime) / 1000)) : 0;
+            const noteAddition = safeReason ? `\n[Terminated by Interviewer: ${safeReason}]` : '\n[Terminated by Interviewer]';
 
             await Interview.findByIdAndUpdate(roomId, {
                 status: 'terminated',
-                decision: decision || 'reject',
+                decision: safeDecision,
                 endTime: now,
                 actualDuration: dur,
                 interviewerNotes: (interview.interviewerNotes || '') + noteAddition
-            });
+            }, { runValidators: true });
+
+            roomAnomalyHistory.delete(String(roomId));
 
             // Broadcast to all participants in the room
             proctorNamespace.to(String(roomId)).emit('interview_terminated', {
                 roomId: String(roomId),
-                reason: reason || 'Session terminated by interviewer.',
-                decision: decision || 'reject',
+                reason: safeReason || 'Session terminated by interviewer.',
+                decision: safeDecision,
                 timestamp: now
             });
             console.log(`[SOCKET-PROCTOR] Interview ${roomId} terminated by interviewer.`);
@@ -1341,13 +2030,16 @@ proctorNamespace.on('connection', (socket) => {
     });
 
     socket.on('assign_question', (data) => {
-        socket.to(String(data.roomId)).emit('question_assigned', data.question);
-        console.log(`[PROCTOR] Question assigned in room ${data.roomId}: ${data.question.title}`);
+        const roomId = String(data?.roomId || '').trim();
+        if (!roomId || !data?.question) return;
+        socket.to(roomId).emit('question_assigned', data.question);
+        console.log(`[PROCTOR] Question assigned in room ${roomId}: ${data.question.title || 'Untitled'}`);
     });
 
     socket.on('answer_update', (data) => {
-        if (!data?.roomId || !data?.questionId) return;
-        socket.to(String(data.roomId)).emit('answer_updated', {
+        const roomId = String(data?.roomId || '').trim();
+        if (!roomId || data.questionId === undefined || data.questionId === null || data.questionId === '') return;
+        socket.to(roomId).emit('answer_updated', {
             questionId: String(data.questionId),
             questionIndex: Number.isInteger(data.questionIndex) ? data.questionIndex : null,
             answer: typeof data.answer === 'string' ? data.answer : '',
@@ -1358,43 +2050,56 @@ proctorNamespace.on('connection', (socket) => {
 
     socket.on('anomaly_alert', async (data) => {
         try {
-            const interview = await Interview.findById(data.roomId);
+            if (!data?.roomId || !isValidObjectId(data.roomId)) return;
+            const roomId = String(data.roomId);
+            const interview = await Interview.findById(roomId);
             if (!interview) return;
+
+            const safeSeverity = LOG_SEVERITIES.includes(data.severity) ? data.severity : 'medium';
+            const safeConfidence = clampNumber(data.confidence, 0, 1, 1.0);
+            const safeEvent = typeof data.event === 'string' && data.event.trim() ? data.event.trim() : 'ANOMALY';
+            const safeDetails = typeof data.details === 'string' ? data.details : '';
 
             const newLog = await Log.create({
                 interviewId: interview._id,
-                anomalyType: data.event,
-                severity: data.severity,
-                confidence: data.confidence || 1.0,
-                details: data.details || ''
+                anomalyType: safeEvent,
+                severity: safeSeverity,
+                confidence: safeConfidence,
+                details: safeDetails
             });
 
-            const penalty = data.severity === 'high' ? 10 : data.severity === 'medium' ? 5 : 1;
-            const updatedInterview = await Interview.findByIdAndUpdate(
-                interview._id,
-                { $set: { trustScore: Math.max(0, interview.trustScore - penalty) } },
-                { new: true }
-            );
+            const penalty = safeSeverity === 'high' ? 10 : safeSeverity === 'medium' ? 5 : 1;
+            const updatedInterview = await applyTrustPenalty(interview._id, penalty);
+            const updatedScore = updatedInterview ? updatedInterview.trustScore : Math.max(0, (interview.trustScore ?? 100) - penalty);
+
+            const alertPayload = {
+                ...data,
+                roomId,
+                event: safeEvent,
+                severity: safeSeverity,
+                confidence: safeConfidence,
+                details: safeDetails,
+                logId: newLog._id,
+                timestamp: newLog.timestamp,
+                trustScore: updatedScore
+            };
 
             // Broadcast alert to room
-            socket.to(String(data.roomId)).emit('proctor_alert', {
-                ...data, logId: newLog._id, timestamp: newLog.timestamp
-            });
+            socket.to(roomId).emit('proctor_alert', alertPayload);
 
             // Broadcast score update to entire room
-            proctorNamespace.to(String(data.roomId)).emit('score_update', {
-                roomId: data.roomId,
-                score: updatedInterview.trustScore
+            proctorNamespace.to(roomId).emit('score_update', {
+                roomId,
+                score: updatedScore
             });
 
             // Global alert for interviewer monitoring feed
             proctorNamespace.emit('global_proctor_alert', {
-                ...data, logId: newLog._id, timestamp: newLog.timestamp,
-                candidateId: interview.candidateId,
-                trustScore: updatedInterview.trustScore
+                ...alertPayload,
+                candidateId: interview.candidateId
             });
 
-            console.log(`[PROCTOR] Anomaly: ${data.event} (${data.severity}) — Trust: ${updatedInterview.trustScore}`);
+            console.log(`[PROCTOR] Anomaly: ${safeEvent} (${safeSeverity}) — Trust: ${updatedScore}`);
         } catch (err) {
             console.error('[PROCTOR] Error processing anomaly:', err.message);
         }
@@ -1403,24 +2108,25 @@ proctorNamespace.on('connection', (socket) => {
     socket.on('send_warning', async (data) => {
         try {
             const { roomId, message, warningType } = data || {};
-            if (!roomId) return;
+            if (!roomId || !isValidObjectId(roomId)) return;
             const interview = await Interview.findById(roomId);
             if (!interview) return;
 
+            const safeMessage = typeof message === 'string' && message.trim() ? message.trim() : 'Warning issued by proctor';
             const newLog = await Log.create({
                 interviewId: interview._id,
-                anomalyType: warningType || 'PROCTOR_WARNING',
+                anomalyType: typeof warningType === 'string' && warningType.trim() ? warningType.trim() : 'PROCTOR_WARNING',
                 severity: 'medium',
                 confidence: 1.0,
-                details: message || 'Warning issued by proctor'
+                details: safeMessage
             });
 
             const alertData = {
                 roomId: String(roomId),
-                event: 'PROCTOR_WARNING',
+                event: newLog.anomalyType,
                 severity: 'medium',
-                details: message || 'Proctor warning issued',
-                message: message || 'Proctor warning issued',
+                details: safeMessage,
+                message: safeMessage,
                 timestamp: newLog.timestamp,
                 logId: newLog._id,
                 candidateId: interview.candidateId
@@ -1429,7 +2135,7 @@ proctorNamespace.on('connection', (socket) => {
             proctorNamespace.to(String(roomId)).emit('candidate_warning', alertData);
             proctorNamespace.to(String(roomId)).emit('proctor_alert', alertData);
             proctorNamespace.emit('global_proctor_alert', alertData);
-            console.log(`[PROCTOR] Warning sent to room ${roomId}: ${message}`);
+            console.log(`[PROCTOR] Warning sent to room ${roomId}: ${safeMessage}`);
         } catch (err) {
             console.error('[PROCTOR] Error in send_warning:', err.message);
         }
@@ -1438,29 +2144,34 @@ proctorNamespace.on('connection', (socket) => {
     socket.on('flag_incident', async (data) => {
         try {
             const { roomId, tag, severity = 'medium', details, penalty = 5 } = data || {};
-            if (!roomId) return;
+            if (!roomId || !isValidObjectId(roomId)) return;
             const interview = await Interview.findById(roomId);
             if (!interview) return;
 
+            const safeSeverity = LOG_SEVERITIES.includes(severity) ? severity : 'medium';
+            const safePenalty = clampPenalty(penalty, 5);
+            const safeTag = typeof tag === 'string' && tag.trim() ? tag.trim() : 'MANUAL_FLAG';
+            const safeDetails = typeof details === 'string' && details.trim() ? details.trim() : `Manual incident flag: ${safeTag}`;
+
             const newLog = await Log.create({
                 interviewId: interview._id,
-                anomalyType: tag || 'MANUAL_FLAG',
-                severity,
+                anomalyType: safeTag,
+                severity: safeSeverity,
                 confidence: 1.0,
-                details: details || `Manual incident flag: ${tag}`
+                details: safeDetails
             });
 
-            const updatedScore = Math.max(0, (interview.trustScore || 100) - Number(penalty));
-            await Interview.findByIdAndUpdate(interview._id, { trustScore: updatedScore });
+            const updatedInterview = await applyTrustPenalty(interview._id, safePenalty);
+            const updatedScore = updatedInterview ? updatedInterview.trustScore : Math.max(0, (interview.trustScore ?? 100) - safePenalty);
 
             const alertData = {
                 roomId: String(roomId),
-                event: tag || 'MANUAL_FLAG',
-                severity,
-                details: details || `Flagged: ${tag}`,
+                event: safeTag,
+                severity: safeSeverity,
+                details: safeDetails,
                 timestamp: newLog.timestamp,
                 logId: newLog._id,
-                penalty,
+                penalty: safePenalty,
                 candidateId: interview.candidateId,
                 trustScore: updatedScore
             };
@@ -1471,7 +2182,7 @@ proctorNamespace.on('connection', (socket) => {
                 score: updatedScore
             });
             proctorNamespace.emit('global_proctor_alert', alertData);
-            console.log(`[PROCTOR] Incident flagged in room ${roomId}: ${tag} (-${penalty})`);
+            console.log(`[PROCTOR] Incident flagged in room ${roomId}: ${safeTag} (-${safePenalty})`);
         } catch (err) {
             console.error('[PROCTOR] Error in flag_incident:', err.message);
         }
@@ -1483,21 +2194,31 @@ proctorNamespace.on('connection', (socket) => {
 // Chat namespace
 const chatNamespace = io.of('/chat');
 chatNamespace.on('connection', (socket) => {
-    socket.on('join_room', (roomId) => socket.join(String(roomId)));
+    socket.on('join_room', (roomId) => {
+        const normalizedRoomId = String(roomId || '').trim();
+        if (!normalizedRoomId) return;
+        socket.join(normalizedRoomId);
+    });
 
     socket.on('send_message', async (data) => {
         try {
+            const { interviewId, senderId, senderRole, senderName, message } = data || {};
+            if (!isValidObjectId(interviewId) || !isValidObjectId(senderId)) return;
+            if (!['candidate', 'interviewer'].includes(senderRole)) return;
+            if (typeof message !== 'string' || !message.trim()) return;
+
+            const trimmedMessage = message.trim();
             const msg = await Chat.create({
-                interviewId: data.interviewId,
-                senderId: data.senderId,
-                senderRole: data.senderRole,
-                message: data.message
+                interviewId,
+                senderId,
+                senderRole,
+                message: trimmedMessage
             });
-            chatNamespace.to(String(data.interviewId)).emit('new_message', {
+            chatNamespace.to(String(interviewId)).emit('new_message', {
                 id: msg._id,
-                senderRole: data.senderRole,
-                senderName: data.senderName,
-                message: data.message,
+                senderRole,
+                senderName: typeof senderName === 'string' ? senderName : senderRole,
+                message: trimmedMessage,
                 timestamp: msg.timestamp
             });
         } catch (err) {
@@ -1524,14 +2245,18 @@ function cleanJsonText(rawText) {
 
 app.post('/api/launch-electron', async (req, res) => {
     try {
-        const { username, role, interviewId } = req.body;
-        if (!username) {
+        const { username, role, interviewId } = req.body || {};
+        if (typeof username !== 'string' || !username.trim()) {
             return res.status(400).json({ error: 'Username is required' });
         }
+        const safeUser = username.trim().replace(/[^a-zA-Z0-9._@-]/g, '');
+        if (!safeUser) {
+            return res.status(400).json({ error: 'Username contains no valid characters.' });
+        }
 
-        const user = await User.findOne({ username });
+        const user = await User.findOne({ username: username.trim() });
         const userRole = role || user?.role || 'candidate';
-        let finalInterviewId = interviewId;
+        let finalInterviewId = interviewId && isValidObjectId(interviewId) ? String(interviewId) : null;
 
         // If candidate and no interviewId supplied, check database or auto-provision
         if (userRole === 'candidate' && !finalInterviewId) {
@@ -1548,40 +2273,45 @@ app.post('/api/launch-electron', async (req, res) => {
                         trustScore: 100
                     });
                     finalInterviewId = String(newInt._id);
-                    console.log(`[LAUNCH] Auto-created interview ${finalInterviewId} for candidate ${username}`);
+                    console.log(`[LAUNCH] Auto-created interview ${finalInterviewId} for candidate ${safeUser}`);
                 }
             }
         }
 
         latestActiveTerminalSession = {
-            username,
-            role: userRole,
+            username: username.trim(),
+            role: ['candidate', 'interviewer', 'admin'].includes(userRole) ? userRole : 'candidate',
             interviewId: finalInterviewId || null,
-            fullname: user?.fullname || username,
+            fullname: user?.fullname || username.trim(),
             timestamp: Date.now()
         };
 
         const electronDir = path.join(__dirname, '..', 'electron-client');
         const electronExe = path.join(electronDir, 'node_modules', 'electron', 'dist', 'electron.exe');
-        console.log(`[LAUNCH] Spawning Electron terminal for "${username}" (role: ${userRole}, interview: ${finalInterviewId || 'none'})...`);
+        console.log(`[LAUNCH] Spawning Electron terminal for "${safeUser}" (role: ${latestActiveTerminalSession.role}, interview: ${finalInterviewId || 'none'})...`);
 
         let child;
+        const safeRole = latestActiveTerminalSession.role;
+        const safeInterviewId = finalInterviewId ? String(finalInterviewId).replace(/[^a-zA-Z0-9_-]/g, '') : '';
         if (fs.existsSync(electronExe)) {
             // Direct launch of Electron binary — fast, reliable, bypasses shell escaping
-            child = spawn(electronExe, ['.', `--user=${username}`, `--role=${userRole}`, `--interview=${finalInterviewId || ''}`], {
+            child = spawn(electronExe, ['.', `--user=${safeUser}`, `--role=${safeRole}`, `--interview=${safeInterviewId}`], {
                 cwd: electronDir,
                 detached: true,
                 stdio: 'ignore'
             });
         } else {
-            // Fallback via npm start
-            const spawnCmd = `set PATH=%PATH%;C:\\Program Files\\nodejs;C:\\Program Files (x86)\\nodejs && npm start -- --user="${username}" --role="${userRole}" --interview="${finalInterviewId || ''}"`;
-            child = spawn('cmd.exe', ['/c', spawnCmd], {
+            // Safe fallback without cmd.exe string interpolation
+            const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+            child = spawn(npmCmd, ['start', '--', `--user=${safeUser}`, `--role=${safeRole}`, `--interview=${safeInterviewId}`], {
                 cwd: electronDir,
                 detached: true,
                 stdio: 'ignore'
             });
         }
+        child.on('error', (spawnErr) => {
+            console.error('[LAUNCH] Child process spawn error:', spawnErr.message);
+        });
         child.unref();
 
         res.json({
@@ -1591,7 +2321,7 @@ app.post('/api/launch-electron', async (req, res) => {
         });
     } catch (err) {
         console.error('[LAUNCH] Error launching electron:', err);
-        res.status(500).json({ error: 'Failed to launch Electron terminal: ' + err.message });
+        res.status(500).json({ error: 'Unable to launch the candidate terminal right now. Please try again.' });
     }
 });
 
@@ -1622,16 +2352,26 @@ app.get('/api/candidate/active-session', (req, res) => {
 // Temporal smoothing state: track consecutive anomaly counts per room
 const roomAnomalyHistory = new Map(); // roomId → { lastAnomalyType, consecutiveCount, lastAlertTime }
 
+const ROOM_HISTORY_TTL_MS = 60 * 60 * 1000;
 function getRoomHistory(roomId) {
+    const now = Date.now();
+    if (roomAnomalyHistory.size > 500) {
+        for (const [k, v] of roomAnomalyHistory.entries()) {
+            if (now - (v.lastSeen || 0) > ROOM_HISTORY_TTL_MS) roomAnomalyHistory.delete(k);
+        }
+    }
     if (!roomAnomalyHistory.has(roomId)) {
         roomAnomalyHistory.set(roomId, {
             lastAnomalyType: null,
             consecutiveCount: 0,
             lastAlertTime: 0,
-            lastNormalCount: 0
+            lastNormalCount: 0,
+            lastSeen: now
         });
     }
-    return roomAnomalyHistory.get(roomId);
+    const entry = roomAnomalyHistory.get(roomId);
+    entry.lastSeen = now;
+    return entry;
 }
 
 // Minimum consecutive anomaly frames before triggering an alert
@@ -1641,10 +2381,10 @@ const CONFIDENCE_THRESHOLD = 0.80;
 // Cooldown between alerts of the same type (ms)
 const ALERT_COOLDOWN_MS = 25000;
 
-app.post('/api/proctor/analyze-frame', async (req, res) => {
+app.post('/api/proctor/analyze-frame', aiRateLimiter, async (req, res) => {
     try {
-        const { image, roomId } = req.body;
-        if (!image) {
+        const { image, roomId } = req.body || {};
+        if (typeof image !== 'string' || !image.trim()) {
             return res.status(400).json({ error: 'Image data is required' });
         }
 
@@ -1653,7 +2393,7 @@ app.post('/api/proctor/analyze-frame', async (req, res) => {
             return res.json({
                 hasGemini: false,
                 analyzed: false,
-                message: 'Gemini API key not configured. Please add GEMINI_API_KEY to your backend environment variables (Render Dashboard or backend/.env).'
+                message: 'Automated visual monitoring is unavailable right now.'
             });
         }
 
@@ -1706,22 +2446,30 @@ Be conservative, accurate, and fair. Prioritize high accuracy and avoid false al
                         response_mime_type: "application/json",
                         temperature: 0.05
                     }
-                })
+                }),
+                signal: AbortSignal.timeout(15000)
             }
         );
 
         if (!geminiRes.ok) {
-            const errData = await geminiRes.json();
-            throw new Error(errData.error?.message || 'Gemini vision request failed');
+            const errData = await geminiRes.json().catch(() => ({}));
+            throw new Error(sanitizeError(errData.error?.message || 'Gemini vision request failed', GEMINI_KEY));
         }
 
         const data = await geminiRes.json();
         const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (!rawText) {
+            return res.json({
+                success: true, hasGemini: true, analyzed: false,
+                result: { alert: null, severity: null, penalty: 0, eventCode: null, skipped: 'empty_response' }
+            });
+        }
         const cleaned = cleanJsonText(rawText);
         const result = JSON.parse(cleaned);
 
         // ── Confidence gating: ignore low-confidence results ──────────────
-        const confidence = Number(result.confidence) || 0.5;
+        const parsedConf = Number(result.confidence);
+        const confidence = Number.isFinite(parsedConf) ? Math.min(1, Math.max(0, parsedConf)) : 0.5;
         if (confidence < CONFIDENCE_THRESHOLD) {
             return res.json({
                 success: true, hasGemini: true, analyzed: true,
@@ -1735,14 +2483,15 @@ Be conservative, accurate, and fair. Prioritize high accuracy and avoid false al
         let severity = null;
         let penalty = 0;
 
+        const suspiciousObjects = Array.isArray(result.suspiciousObjects) ? result.suspiciousObjects : [];
         if (result.lightingCondition === 'obstructed') {
             eventCode = 'camera_obstructed'; alert = 'Camera appears obstructed or covered'; severity = 'high'; penalty = 10;
         } else if (result.faceCount === 0 || result.faceDetected === false) {
             eventCode = 'no_face'; alert = 'Face not detected — candidate may be away from camera'; severity = 'high'; penalty = 10;
         } else if (result.faceCount > 1 || result.guestDetected === true) {
             eventCode = 'multiple_faces'; alert = 'Additional person may be present in frame'; severity = 'high'; penalty = 10;
-        } else if (result.suspiciousObjects && result.suspiciousObjects.length > 0) {
-            eventCode = 'suspicious_material'; alert = 'Possible unauthorized material: ' + result.suspiciousObjects.join(', '); severity = 'high'; penalty = 10;
+        } else if (suspiciousObjects.length > 0) {
+            eventCode = 'suspicious_material'; alert = 'Possible unauthorized material: ' + suspiciousObjects.join(', '); severity = 'high'; penalty = 10;
         } else if (result.lookingAway === true) {
             eventCode = 'off_screen_gaze'; alert = 'Candidate looking significantly away from screen'; severity = 'medium'; penalty = 5;
         } else if (result.motionAnomaly === true) {
@@ -1830,7 +2579,8 @@ Respond with JSON:
                                     response_mime_type: "application/json",
                                     temperature: 0.05
                                 }
-                            })
+                            }),
+                            signal: AbortSignal.timeout(15000)
                         }
                     );
 
@@ -1839,7 +2589,9 @@ Respond with JSON:
                         const verifyText = verifyData.candidates?.[0]?.content?.parts?.[0]?.text;
                         if (verifyText) {
                             const verifyResult = JSON.parse(cleanJsonText(verifyText));
-                            if (verifyResult.confirmed === false || (Number(verifyResult.confidence) || 0) < 0.70) {
+                            const parsedVerifyConf = Number(verifyResult.confidence);
+                            const verifyConf = Number.isFinite(parsedVerifyConf) ? parsedVerifyConf : 0;
+                            if (verifyResult.confirmed === false || verifyConf < 0.70) {
                                 verified = false;
                                 console.log(`[PROCTOR-AI] High-severity alert "${eventCode}" was NOT confirmed by verification model. Suppressing.`);
                             } else {
@@ -1849,7 +2601,7 @@ Respond with JSON:
                     }
                 } catch (verifyErr) {
                     // Verification failed — proceed with caution, still allow the alert
-                    console.warn('[PROCTOR-AI] Verification model call failed:', verifyErr.message);
+                    console.warn('[PROCTOR-AI] Verification model call failed:', sanitizeError(verifyErr.message, GEMINI_KEY));
                 }
             }
 
@@ -1874,39 +2626,38 @@ Respond with JSON:
             result.penalty = penalty;
             result.eventCode = eventCode;
 
-            if (roomId) {
-                const detailsText = `AI Proctor: ${alert}.${result.suspiciousObjects?.length ? ' Items: ' + result.suspiciousObjects.join(', ') : ''}`;
-                const newLog = await Log.create({
-                    interviewId: roomId,
-                    anomalyType: eventCode,
-                    severity: severity,
-                    confidence: confidence,
-                    details: detailsText.trim()
-                });
-
-                // Apply penalty to trust score (server is the single source of truth)
-                const updated = await Interview.findByIdAndUpdate(
-                    roomId,
-                    { $inc: { trustScore: -penalty } },
-                    { new: true }
-                );
-
-                proctorNamespace.to(String(roomId)).emit('proctor_alert', {
-                    roomId: String(roomId),
-                    event: eventCode,
-                    severity: severity,
-                    confidence: confidence,
-                    logId: newLog._id,
-                    details: newLog.details,
-                    timestamp: newLog.timestamp,
-                    source: 'gemini_ai'
-                });
-
-                if (updated) {
-                    proctorNamespace.to(String(roomId)).emit('score_update', {
-                        roomId: String(roomId),
-                        score: Math.max(0, updated.trustScore)
+            if (roomId && isValidObjectId(roomId)) {
+                const interviewExists = await Interview.findById(roomId).select('_id candidateId');
+                if (interviewExists) {
+                    const detailsText = `AI Proctor: ${alert}.${suspiciousObjects.length ? ' Items: ' + suspiciousObjects.join(', ') : ''}`;
+                    const newLog = await Log.create({
+                        interviewId: roomId,
+                        anomalyType: eventCode,
+                        severity: severity,
+                        confidence: confidence,
+                        details: detailsText.trim()
                     });
+
+                    // Apply penalty to trust score atomically clamped to [0, 100]
+                    const updated = await applyTrustPenalty(roomId, penalty);
+
+                    proctorNamespace.to(String(roomId)).emit('proctor_alert', {
+                        roomId: String(roomId),
+                        event: eventCode,
+                        severity: severity,
+                        confidence: confidence,
+                        logId: newLog._id,
+                        details: newLog.details,
+                        timestamp: newLog.timestamp,
+                        source: 'gemini_ai'
+                    });
+
+                    if (updated) {
+                        proctorNamespace.to(String(roomId)).emit('score_update', {
+                            roomId: String(roomId),
+                            score: Math.max(0, updated.trustScore)
+                        });
+                    }
                 }
             }
         } else {
@@ -1924,16 +2675,61 @@ Respond with JSON:
 
         res.json({ success: true, hasGemini: true, analyzed: true, result });
     } catch (err) {
-        const sanitized = sanitizeError(err.message, getGeminiKey());
+        const sanitized = sanitizeError(err?.message, getGeminiKey());
         console.error('[PROCTOR-FRAME] Error:', sanitized);
-        res.status(500).json({ error: sanitized });
+        res.status(500).json({ error: 'Unable to analyze frame right now.' });
     }
 });
 
-// ─── Start Server ─────────────────────────────────────────────────────────────
-server.listen(PORT, () => {
-    const geminiKey = getGeminiKey();
-    console.log(`🚀 ProctorAI Backend v2.0 running on port ${PORT}`);
-    console.log(`   API: http://localhost:${PORT}`);
-    console.log(`   Gemini AI: ${geminiKey ? `Active (Masked: ${maskSecret(geminiKey)})` : 'Not configured (Mock / heuristic fallback active)'}`);
+// ─── Global Error Handler (malformed JSON, payload too large, etc.) ──────────
+app.use((err, req, res, next) => {
+    if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+        return res.status(400).json({ error: 'Invalid JSON payload' });
+    }
+    if (err?.type === 'entity.too.large') {
+        return res.status(413).json({ error: 'Payload too large' });
+    }
+    console.error('[SERVER] Unhandled error:', sanitizeError(err?.message || String(err), getGeminiKey()));
+    res.status(err?.status || 500).json({ error: 'Internal server error' });
 });
+
+// ─── Start Server ─────────────────────────────────────────────────────────────
+function startListening() {
+    server.listen(PORT, () => {
+        const geminiKey = getGeminiKey();
+        console.log(`🚀 ProctorAI Backend v2.0 running on port ${PORT}`);
+        console.log(`   API: http://localhost:${PORT}`);
+        console.log(`   AI Mode: ${geminiKey ? 'Live' : 'Standard'}`);
+    });
+}
+
+if (require.main === module) {
+    bootstrap();
+}
+
+module.exports = {
+    app,
+    server,
+    io,
+    bootstrap,
+    helpers: {
+        clampNumber,
+        clampPenalty,
+        applyTrustPenalty,
+        getGeminiKey,
+        maskSecret,
+        sanitizeError,
+        sanitizeInput,
+        publicErrorMessage,
+        signToken,
+        verifyToken,
+        revokeToken,
+        cleanJsonText,
+        hashPassword,
+        verifyPassword,
+        isValidObjectId,
+        escapeRegex,
+        roomAnomalyHistory,
+        cleanupLegacyDemoData
+    }
+};

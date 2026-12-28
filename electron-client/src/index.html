@@ -3,6 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://ai-proctoring-system-8nma.onrender.com http://localhost:5000 http://127.0.0.1:5000; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; connect-src 'self' https://ai-proctoring-system-8nma.onrender.com wss://ai-proctoring-system-8nma.onrender.com http://localhost:5000 ws://localhost:5000 http://127.0.0.1:5000 ws://127.0.0.1:5000; object-src 'none'; base-uri 'self'; form-action 'self';">
     <title>ProctorAI — Secure Exam Terminal</title>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="style.css">
@@ -15,7 +16,7 @@
         <span class="pulse-dot"></span>
         <span id="global-status-text">ProctorAI Terminal</span>
     </div>
-    <button id="global-exit-btn" class="global-exit-btn" onclick="exitApplication()" title="Exit application immediately">
+    <button id="global-exit-btn" class="global-exit-btn" title="Exit application immediately">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
             <line x1="18" y1="6" x2="6" y2="18"></line>
             <line x1="6" y1="6" x2="18" y2="18"></line>
@@ -31,8 +32,8 @@
         <div class="login-card">
             <div class="logo-ring">
                 <svg width="48" height="48" viewBox="0 0 48 48" fill="none">
-                    <circle cx="24" cy="24" r="22" stroke="#F59E0B" stroke-width="2.5"/>
-                    <path d="M24 12L28 20H36L30 25L32 33L24 28L16 33L18 25L12 20H20L24 12Z" fill="#F59E0B"/>
+                    <circle cx="24" cy="24" r="22" stroke="#3b82f6" stroke-width="2.5"/>
+                    <path d="M24 12L28 20H36L30 25L32 33L24 28L16 33L18 25L12 20H20L24 12Z" fill="#3b82f6"/>
                 </svg>
             </div>
             <h1>ProctorAI</h1>
@@ -48,13 +49,13 @@
                 <label>Password</label>
                 <input id="login-password" type="password" placeholder="Enter your password">
             </div>
-            <button id="login-btn" class="btn-primary" onclick="doLogin()">
+            <button id="login-btn" class="btn-primary">
                 <span id="login-btn-text">Enter Exam Portal</span>
                 <span id="login-spinner" class="spinner hidden"></span>
             </button>
 
             <p class="login-note">🔒 This is a secure, monitored environment. All activity is recorded.</p>
-            <button type="button" class="btn-login-exit" onclick="exitApplication()">
+            <button type="button" id="login-exit-btn" class="btn-login-exit">
                 ✕ Exit Application
             </button>
         </div>
@@ -80,7 +81,7 @@
         <!-- Right: Checks + Info -->
         <div class="checks-panel">
             <div class="welcome-badge">
-                <svg width="20" height="20" viewBox="0 0 48 48" fill="none"><circle cx="24" cy="24" r="22" stroke="#F59E0B" stroke-width="2.5"/><path d="M24 12L28 20H36L30 25L32 33L24 28L16 33L18 25L12 20H20L24 12Z" fill="#F59E0B"/></svg>
+                <svg width="20" height="20" viewBox="0 0 48 48" fill="none"><circle cx="24" cy="24" r="22" stroke="#3b82f6" stroke-width="2.5"/><path d="M24 12L28 20H36L30 25L32 33L24 28L16 33L18 25L12 20H20L24 12Z" fill="#3b82f6"/></svg>
                 Welcome, <span id="candidate-name">Candidate</span>
             </div>
             <h2>System Check</h2>
@@ -97,8 +98,8 @@
                 <div class="check-item" id="check-backend">
                     <div class="check-icon pending">⏳</div>
                     <div class="check-info">
-                        <div class="check-title">Backend Connection</div>
-                        <div class="check-desc" id="check-backend-desc">Connecting to servers...</div>
+                        <div class="check-title">Connection</div>
+                        <div class="check-desc" id="check-backend-desc">Connecting...</div>
                     </div>
                 </div>
                 <div class="check-item" id="check-interview">
@@ -148,14 +149,14 @@
 
             <!-- Action Controls -->
             <div class="syscheck-action-buttons">
-                <button id="start-exam-btn" class="btn-primary disabled" disabled onclick="beginExam()">
+                <button id="start-exam-btn" class="btn-primary disabled" disabled>
                     🔒 Lock Screen & Begin Exam
                 </button>
                 <div class="syscheck-secondary-row">
-                    <button type="button" id="retry-checks-btn" class="btn-retry" onclick="runSystemChecks()">
+                    <button type="button" id="retry-checks-btn" class="btn-retry">
                         🔄 Retry Camera & Checks
                     </button>
-                    <button type="button" id="syscheck-exit-btn" class="btn-syscheck-exit" onclick="exitApplication()">
+                    <button type="button" id="syscheck-exit-btn" class="btn-syscheck-exit">
                         ✕ Exit Application
                     </button>
                 </div>
@@ -167,7 +168,7 @@
 <!-- ─── SCREEN 3: EXAM (KIOSK) ─────────────────────────────────────── -->
 <div id="screen-exam" class="screen">
     <!-- Emergency Exit Button (always visible, top-left corner) -->
-    <button id="emergency-exit-btn" class="emergency-exit-btn" onclick="showEmergencyExitModal()" title="Emergency Exit">
+    <button id="emergency-exit-btn" class="emergency-exit-btn" title="Emergency Exit">
         🚪
     </button>
 
@@ -180,8 +181,8 @@
             <p class="emergency-exit-warn">Type <strong>EXIT</strong> below to confirm:</p>
             <input id="emergency-exit-input" type="text" placeholder="Type EXIT to confirm" autocomplete="off" spellcheck="false">
             <div class="emergency-exit-actions">
-                <button class="btn-cancel" onclick="hideEmergencyExitModal()">Cancel</button>
-                <button class="btn-emergency-confirm" onclick="confirmEmergencyExit()">Exit Now</button>
+                <button id="emergency-cancel-btn" class="btn-cancel">Cancel</button>
+                <button id="emergency-confirm-btn" class="btn-emergency-confirm">Exit Now</button>
             </div>
         </div>
     </div>
@@ -190,7 +191,7 @@
     <div class="exam-topbar">
         <div class="topbar-left">
             <div class="proctor-logo">
-                <svg width="22" height="22" viewBox="0 0 48 48" fill="none"><circle cx="24" cy="24" r="22" stroke="#F59E0B" stroke-width="2.5"/><path d="M24 12L28 20H36L30 25L32 33L24 28L16 33L18 25L12 20H20L24 12Z" fill="#F59E0B"/></svg>
+                <svg width="22" height="22" viewBox="0 0 48 48" fill="none"><circle cx="24" cy="24" r="22" stroke="#3b82f6" stroke-width="2.5"/><path d="M24 12L28 20H36L30 25L32 33L24 28L16 33L18 25L12 20H20L24 12Z" fill="#3b82f6"/></svg>
                 ProctorAI
             </div>
             <div class="proctor-badge">SECURE EXAM MODE</div>
@@ -230,7 +231,7 @@
                 <span>Trust Score Penalty: <strong id="alert-dialog-penalty">-10 pts</strong></span>
                 <span>Remaining Trust: <strong id="alert-dialog-score">90</strong></span>
             </div>
-            <button class="alert-dialog-btn" onclick="dismissAlertDialog()">I Acknowledge & Return to Exam</button>
+            <button id="alert-dialog-dismiss-btn" class="alert-dialog-btn">I Acknowledge & Return to Exam</button>
         </div>
     </div>
 
@@ -260,7 +261,7 @@
                 <div id="code-section" class="code-section hidden">
                     <div class="code-toolbar">
                         <span class="code-lang" id="code-lang-label">JavaScript</span>
-                        <button class="btn-run" onclick="runCode()">▶ Run Code</button>
+                        <button id="run-code-btn" class="btn-run">▶ Run Code</button>
                     </div>
                     <textarea id="code-editor" class="code-editor" placeholder="Write your solution here..." spellcheck="false" autocorrect="off" autocapitalize="off"></textarea>
                     <div id="code-output" class="code-output hidden">
@@ -277,12 +278,12 @@
 
             <!-- Navigation -->
             <div class="exam-nav">
-                <button class="btn-nav" onclick="prevQuestion()">← Previous</button>
+                <button id="prev-q-btn" class="btn-nav">← Previous</button>
                 <div class="q-progress">
                     <span id="q-progress-text">1 / 1</span>
                     <div class="progress-bar"><div id="progress-fill" class="progress-fill"></div></div>
                 </div>
-                <button class="btn-nav" onclick="nextQuestion()">Next →</button>
+                <button id="next-q-btn" class="btn-nav">Next →</button>
             </div>
         </div>
 
@@ -313,7 +314,7 @@
                 </div>
             </div>
 
-            <button class="btn-end" onclick="confirmEndInterview()">
+            <button id="end-interview-btn" class="btn-end">
                 🏁 End Interview
             </button>
         </div>
@@ -327,8 +328,8 @@
         <h3>Submit & End Interview?</h3>
         <p>All your answers will be saved and submitted for evaluation. This action cannot be undone.</p>
         <div class="modal-actions">
-            <button class="btn-cancel" onclick="closeModal()">Continue Exam</button>
-            <button class="btn-confirm" onclick="submitAndEnd()">Submit & End</button>
+            <button id="modal-end-cancel-btn" class="btn-cancel">Continue Exam</button>
+            <button id="modal-end-confirm-btn" class="btn-confirm">Submit & End</button>
         </div>
     </div>
 </div>
@@ -337,13 +338,12 @@
 <div id="screen-done" class="screen">
     <div class="done-card">
         <div class="done-icon">✅</div>
-        <h2>Interview Submitted</h2>
-        <p>Your answers have been saved. The interviewer will review and contact you shortly.</p>
+        <h2 id="done-title">Interview Submitted</h2>
+        <p id="done-desc">Your answers have been saved. The interviewer will review and contact you shortly.</p>
         <p class="done-sub">This window will close automatically in <span id="close-countdown">5</span> seconds.</p>
     </div>
 </div>
 
-<script src="http://localhost:5000/socket.io/socket.io.js"></script>
 <script src="renderer.js"></script>
 </body>
 </html>

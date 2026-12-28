@@ -399,22 +399,19 @@ function groupAnagrams(strs) {
   }
 ];
 
-// Helper to shuffle an array
-function shuffle(array) {
-  const arr = [...array];
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr;
-}
-
 /**
  * Procedurally generates questions matching the requested parameters.
  */
 function generateSmartQuestions({ jobRole = 'Software Engineer', jobLevel = 'senior', topics = [], count = 3 } = {}) {
-  const normalizedTopics = Array.isArray(topics) ? topics.map(t => String(t).toLowerCase()) : [];
-  const normalizedLevel = String(jobLevel).toLowerCase();
+  const normalizedTopics = Array.isArray(topics)
+    ? topics.map(t => String(t ?? '').trim().toLowerCase()).filter(Boolean)
+    : (typeof topics === 'string' && topics.trim() ? topics.split(',').map(t => t.trim().toLowerCase()).filter(Boolean) : []);
+  const normalizedLevel = String(jobLevel ?? 'senior').trim().toLowerCase();
+  const normalizedRole = String(jobRole ?? 'Software Engineer').trim().toLowerCase();
+  const parsedCount = Number(count);
+  const safeCount = Number.isFinite(parsedCount)
+    ? Math.min(QUESTION_CATALOG.length, Math.max(1, Math.floor(parsedCount)))
+    : 3;
 
   // Score candidate templates based on relevance to role, level, and topics
   const scored = QUESTION_CATALOG.map(q => {
@@ -431,7 +428,7 @@ function generateSmartQuestions({ jobRole = 'Software Engineer', jobLevel = 'sen
     if (q.levels.includes(normalizedLevel)) score += 3;
 
     // Role match bonus
-    if (q.roles.some(r => jobRole.toLowerCase().includes(r.toLowerCase()))) score += 2;
+    if (normalizedRole && q.roles.some(r => normalizedRole.includes(r.toLowerCase()))) score += 2;
 
     // Add small random jitter so successive clicks produce distinct sets
     score += Math.random() * 4;
@@ -442,8 +439,8 @@ function generateSmartQuestions({ jobRole = 'Software Engineer', jobLevel = 'sen
   // Sort by relevance score descending
   scored.sort((a, b) => b.score - a.score);
 
-  // Pick top questions up to count
-  const selected = scored.slice(0, Math.max(1, count)).map(q => ({
+  // Pick top questions up to safeCount
+  const selected = scored.slice(0, safeCount).map(q => ({
     title: q.title,
     description: q.description,
     type: q.category,

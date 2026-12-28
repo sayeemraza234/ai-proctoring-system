@@ -1,22 +1,35 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
-  Shield, Users, Activity, LogOut, Key, User, Plus, Trash2, Edit, Search,
-  CheckCircle, XCircle, AlertTriangle, Play, FileText, Lock, RefreshCw,
-  Briefcase, Award, ChevronRight, ChevronLeft, Clock, Eye, EyeOff,
-  Camera, Wifi, BarChart2, MessageSquare, BookOpen,
-  Star, Code, Terminal, Cpu, Monitor, X,
-  Send, Bell, HelpCircle, Brain, Save, Mic,
-  ArrowLeft, PlusCircle, AlertCircle, PhoneOff, AlertOctagon,
-  Sparkles, Layout, Split, Moon, Sun, Palette,
-  PanelLeftClose, PanelLeftOpen, Radio, Copy, Check, Maximize2, Minimize2,
-  MoreVertical, Settings, Layers, Filter
+  Shield, Users, Activity, LogOut, Plus, Trash2, Edit, Search,
+  CheckCircle, XCircle, AlertTriangle, Play, FileText, RefreshCw,
+  Briefcase, ChevronRight, Clock, Eye, EyeOff,
+  BarChart2, BookOpen,
+  Terminal, Cpu, Monitor, X,
+  Send, Bell, HelpCircle, Save,
+  ArrowLeft, AlertCircle, PhoneOff,
+  Sparkles, Moon, Sun,
+  PanelLeftClose, PanelLeftOpen, Check, Minimize2,
+  MoreVertical, Layers
 } from 'lucide-react';
-import LiveStream from './components/LiveStream';
-import AlertsPanel from './components/AlertsPanel';
 import ReportView from './components/ReportView';
 import CandidateExamKiosk from './components/CandidateExamKiosk';
 import LiveMonitoringView from './components/LiveMonitoringView';
 import { io } from 'socket.io-client';
+
+const getStoredToken = () => {
+  try { return localStorage.getItem('proctorai_token') || ''; } catch { return ''; }
+};
+
+const getAuthHeaders = (extra = {}) => {
+  const token = getStoredToken();
+  return token ? { Authorization: `Bearer ${token}`, ...extra } : { ...extra };
+};
+
+const friendlyHttpError = (status, fallback = 'Something went wrong. Please try again.') => {
+  if (status === 429) return 'Too many requests. Please wait a moment and try again.';
+  if (status === 401) return 'Your session has expired. Please sign in again.';
+  return fallback;
+};
 
 const BACKEND = (() => {
   if (import.meta.env.VITE_BACKEND_URL) return import.meta.env.VITE_BACKEND_URL;
@@ -27,12 +40,18 @@ const BACKEND = (() => {
 })();
 
 // ── Utilities ────────────────────────────────────────────────────────────────
-const getTrustColor = (score) => score >= 80 ? 'var(--success)' : score >= 50 ? 'var(--warning)' : 'var(--danger)';
-const getTrustClass = (score) => score >= 80 ? 'trust-high' : score >= 50 ? 'trust-medium' : 'trust-low';
-const getTrustLabel = (score) => score >= 80 ? 'Optimal' : score >= 50 ? 'Moderate' : 'High Risk';
-const formatTimer = (secs) => {
-  const h = Math.floor(secs / 3600), m = Math.floor((secs % 3600) / 60), s = secs % 60;
-  return h > 0 ? `${h}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}` : `${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+const getTrustValue = (score) => {
+  const n = Number(score ?? 100);
+  if (!Number.isFinite(n)) return 100;
+  return Math.min(100, Math.max(0, n));
+};
+const getTrustColor = (score) => {
+  const v = getTrustValue(score);
+  return v >= 80 ? 'var(--success)' : v >= 50 ? 'var(--warning)' : 'var(--danger)';
+};
+const getTrustClass = (score) => {
+  const v = getTrustValue(score);
+  return v >= 80 ? 'trust-high' : v >= 50 ? 'trust-medium' : 'trust-low';
 };
 const formatDate = (d) => d ? new Date(d).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
 
@@ -60,9 +79,17 @@ function Toast({ toasts, removeToast }) {
 
 // ── Confirm Dialog ────────────────────────────────────────────────────────────
 function ConfirmDialog({ message, onConfirm, onCancel }) {
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') onCancel();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onCancel]);
+
   return (
-    <div className="modal-overlay">
-      <div className="modal-panel" style={{ maxWidth: 400, padding: 24 }}>
+    <div className="modal-overlay" onClick={onCancel}>
+      <div className="modal-panel" style={{ maxWidth: 400, padding: 24 }} onClick={e => e.stopPropagation()}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16, textAlign: 'center' }}>
           <div style={{ width: 44, height: 44, borderRadius: '50%', background: 'var(--danger-bg)', border: '1px solid var(--danger-border)', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto' }}>
             <AlertTriangle size={20} style={{ color: 'var(--danger)' }} />
@@ -72,8 +99,8 @@ function ConfirmDialog({ message, onConfirm, onCancel }) {
             <p style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.5, margin: 0 }}>{message}</p>
           </div>
           <div style={{ display: 'flex', gap: 10 }}>
-            <button className="btn btn-secondary w-full" onClick={onCancel} style={{ flex: 1 }}>Cancel</button>
-            <button className="btn btn-danger w-full" onClick={onConfirm} style={{ flex: 1 }}>Confirm</button>
+            <button type="button" className="btn btn-secondary w-full" onClick={onCancel} style={{ flex: 1 }}>Cancel</button>
+            <button type="button" className="btn btn-danger w-full" onClick={onConfirm} style={{ flex: 1 }}>Confirm</button>
           </div>
         </div>
       </div>
@@ -86,6 +113,23 @@ function TerminateInterviewModal({ isOpen, candidate, onClose, onConfirm, isSubm
   const [reasonCategory, setReasonCategory] = useState('Assessment Completed Normally');
   const [extraNotes, setExtraNotes] = useState('');
   const [decisionChoice, setDecisionChoice] = useState('hire');
+
+  useEffect(() => {
+    if (isOpen) {
+      setReasonCategory('Assessment Completed Normally');
+      setExtraNotes('');
+      setDecisionChoice('hire');
+    }
+  }, [isOpen, candidate?.interview_id, candidate?.id]);
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape' && !isSubmitting) onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, isSubmitting, onClose]);
 
   if (!isOpen || !candidate) return null;
 
@@ -254,8 +298,6 @@ export default function App() {
   const [phone, setPhone] = useState('');
   const [company, setCompany] = useState('');
   const [jobTitle, setJobTitle] = useState('');
-  const [department, setDepartment] = useState('');
-  const [linkedIn, setLinkedIn] = useState('');
 
   // Sidebar collapsed state & profile menu popover
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(() => {
@@ -340,37 +382,34 @@ export default function App() {
   const [stats, setStats] = useState(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [filterStatus, setFilterStatus] = useState('all');
-  const [sortBy, setSortBy] = useState('date');
   const [selectedInterview, setSelectedInterview] = useState(null);
   const [isAddCandidateOpen, setIsAddCandidateOpen] = useState(false);
 
-  // Live Monitor Layout & Mode
-  const [monitorLayoutMode, setMonitorLayoutMode] = useState('split'); // 'split' | 'videoFocus' | 'codeFocus'
-  const [isCandidateDrawerOpen, setIsCandidateDrawerOpen] = useState(true);
-  const [isProctorDrawerOpen, setIsProctorDrawerOpen] = useState(true);
-
   // Live Candidate state
   const [candidateLiveCode, setCandidateLiveCode] = useState('');
-  const [candidateLiveLang, setCandidateLiveLang] = useState('javascript');
-  const [candidateWarnings, setCandidateWarnings] = useState([]);
-  const [activeQuestionIdx, setActiveQuestionIdx] = useState(0);
-  const [codeAnswers, setCodeAnswers] = useState({});
-  const [examTimeElapsed, setExamTimeElapsed] = useState(0);
-  const [examDuration, setExamDuration] = useState(5400);
   const [isRunningCode, setIsRunningCode] = useState(false);
   const [codeOutput, setCodeOutput] = useState(null);
   const [codeOutputError, setCodeOutputError] = useState(false);
-  const [interviewQuestions, setInterviewQuestions] = useState([]);
-  const [chatMessages, setChatMessages] = useState([]);
-  const [chatInput, setChatInput] = useState('');
-  const [showChat, setShowChat] = useState(false);
 
   // Interviewer scoring and notes
-  const [interviewerNotes, setInterviewerNotes] = useState('');
-  const [interviewerRating, setInterviewerRating] = useState(0);
-  const [rubricScores, setRubricScores] = useState({ problemSolving: 0, codeQuality: 0, architecture: 0, communication: 0 });
+  const [interviewerNotes, setInterviewerNotesState] = useState('');
+  const [interviewerRating, setInterviewerRatingState] = useState(0);
+  const [rubricScores, setRubricScoresState] = useState({ problemSolving: 0, codeQuality: 0, architecture: 0, communication: 0 });
   const [decision, setDecision] = useState('pending');
-  const [isSavingNotes, setIsSavingNotes] = useState(false);
+  const notesDirtyRef = useRef(false);
+
+  const setInterviewerNotes = useCallback((val) => {
+    notesDirtyRef.current = true;
+    setInterviewerNotesState(val);
+  }, []);
+  const setInterviewerRating = useCallback((val) => {
+    notesDirtyRef.current = true;
+    setInterviewerRatingState(val);
+  }, []);
+  const setRubricScores = useCallback((val) => {
+    notesDirtyRef.current = true;
+    setRubricScoresState(val);
+  }, []);
 
   // AI Evaluation & Co-Pilot
   const [isEvaluating, setIsEvaluating] = useState(false);
@@ -381,18 +420,8 @@ export default function App() {
   const [isAiGeneratingQuestions, setIsAiGeneratingQuestions] = useState(false);
   const [aiStatus, setAiStatus] = useState(null);
 
-  // Live tabs in workspace
-  const [activeLiveTab, setActiveLiveTab] = useState('notes'); // 'notes' | 'code' | 'question' | 'aiCopilot' | 'profile'
   const [showTerminateModal, setShowTerminateModal] = useState(false);
   const [isTerminating, setIsTerminating] = useState(false);
-
-  // Live question form state
-  const [liveQuestionTitle, setLiveQuestionTitle] = useState('');
-  const [liveQuestionDesc, setLiveQuestionDesc] = useState('');
-  const [liveQuestionType, setLiveQuestionType] = useState('coding');
-  const [liveQuestionDifficulty, setLiveQuestionDifficulty] = useState('medium');
-  const [isSendingQuestion, setIsSendingQuestion] = useState(false);
-  const [showQuestionBankPicker, setShowQuestionBankPicker] = useState(false);
 
   // Add candidate form
   const [newCandidateName, setNewCandidateName] = useState('');
@@ -422,13 +451,12 @@ export default function App() {
   const [globalIncidents, setGlobalIncidents] = useState([]);
 
   const proctorSocketRef = useRef(null);
-  const chatSocketRef = useRef(null);
   const notesTimerRef = useRef(null);
 
   // ── API Helpers ────────────────────────────────────────────────────────────
   const fetchIncidents = useCallback(async () => {
     try {
-      const res = await fetch(`${BACKEND}/api/incidents`);
+      const res = await fetch(`${BACKEND}/api/incidents`, { headers: getAuthHeaders() });
       if (res.ok) {
         const data = await res.json();
         setGlobalIncidents(data);
@@ -438,7 +466,7 @@ export default function App() {
 
   const fetchCandidates = useCallback(async () => {
     try {
-      const res = await fetch(`${BACKEND}/api/candidates`);
+      const res = await fetch(`${BACKEND}/api/candidates`, { headers: getAuthHeaders() });
       if (res.ok) setAllCandidates(await res.json());
     } catch {}
   }, []);
@@ -449,21 +477,21 @@ export default function App() {
       if (qFilter.type !== 'all') params.set('type', qFilter.type);
       if (qFilter.difficulty !== 'all') params.set('difficulty', qFilter.difficulty);
       if (qFilter.search) params.set('search', qFilter.search);
-      const res = await fetch(`${BACKEND}/api/questions?${params}`);
+      const res = await fetch(`${BACKEND}/api/questions?${params}`, { headers: getAuthHeaders() });
       if (res.ok) setQuestions(await res.json());
     } catch {}
   }, [qFilter]);
 
   const fetchStats = useCallback(async () => {
     try {
-      const res = await fetch(`${BACKEND}/api/analytics/stats`);
+      const res = await fetch(`${BACKEND}/api/analytics/stats`, { headers: getAuthHeaders() });
       if (res.ok) setStats(await res.json());
     } catch {}
   }, []);
 
   const fetchAiStatus = useCallback(async () => {
     try {
-      const res = await fetch(`${BACKEND}/api/ai/status`);
+      const res = await fetch(`${BACKEND}/api/ai/status`, { headers: getAuthHeaders() });
       if (res.ok) {
         const data = await res.json();
         setAiStatus(data);
@@ -471,32 +499,45 @@ export default function App() {
     } catch {}
   }, []);
 
-  // Handle URL params for direct interviewer role or candidate kiosk route
+  // Restore authenticated session from localStorage and verify active token with /api/me
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const roleParam = params.get('role');
-    const userParam = params.get('user');
-    const viewParam = params.get('view') || params.get('mode');
-    const path = window.location.pathname;
+    let active = true;
+    try {
+      const savedUser = localStorage.getItem('proctorai_user');
+      const savedToken = localStorage.getItem('proctorai_token');
+      if (savedUser) {
+        const parsed = JSON.parse(savedUser);
+        if (parsed && (parsed.role === 'interviewer' || parsed.role === 'candidate') && (parsed._id || parsed.id || parsed.username)) {
+          setLoginRole(parsed.role);
+          setCurrentUser(parsed);
+          setView(parsed.role);
 
-    if (roleParam === 'interviewer') {
-      setLoginRole('interviewer');
-      setCurrentUser({
-        username: userParam || 'Lead Interviewer',
-        fullname: userParam || 'Lead Interviewer',
-        role: 'interviewer'
-      });
-      setView('interviewer');
-    } else if (roleParam === 'candidate') {
-      setLoginRole('candidate');
-      setCurrentUser({
-        username: userParam || 'Candidate',
-        fullname: userParam || 'Candidate',
-        role: 'candidate',
-        interview_id: params.get('interview') || params.get('interviewId')
-      });
-      setView('candidate');
-    }
+          if (savedToken) {
+            fetch(`${BACKEND}/api/me`, { headers: { Authorization: `Bearer ${savedToken}` } })
+              .then(r => {
+                if (!active) return null;
+                if (r.status === 401) {
+                  try {
+                    localStorage.removeItem('proctorai_token');
+                    localStorage.removeItem('proctorai_user');
+                  } catch {}
+                  setCurrentUser(null);
+                  setView('landing');
+                  return null;
+                }
+                return r.ok ? r.json() : null;
+              })
+              .then(freshUser => {
+                if (active && freshUser && freshUser.role) {
+                  setCurrentUser(prev => ({ ...(prev || {}), ...freshUser }));
+                }
+              })
+              .catch(() => {});
+          }
+        }
+      }
+    } catch {}
+    return () => { active = false; };
   }, []);
 
   useEffect(() => {
@@ -518,7 +559,48 @@ export default function App() {
 
   useEffect(() => {
     if (view === 'interviewer' && activeSection === 'questions') fetchQuestions();
-  }, [qFilter, activeSection, fetchQuestions]);
+  }, [view, qFilter, activeSection, fetchQuestions]);
+
+  // Close open modals with Escape key
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.key !== 'Escape') return;
+      if (sendModalQuestion && !isAssigningToCandidate) setSendModalQuestion(null);
+      else if (showAiEval) setShowAiEval(false);
+      else if (isAddCandidateOpen) setIsAddCandidateOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [sendModalQuestion, isAssigningToCandidate, showAiEval, isAddCandidateOpen]);
+
+  // Hydrate interviewer notes/rating/decision when switching selected interview
+  useEffect(() => {
+    if (!selectedInterview?.id) return undefined;
+    let active = true;
+    notesDirtyRef.current = false;
+    setCandidateLiveCode('');
+    setCodeOutput(null);
+    setCodeOutputError(false);
+    setAiFollowups([]);
+    if (notesTimerRef.current) {
+      clearTimeout(notesTimerRef.current);
+      notesTimerRef.current = null;
+    }
+
+    fetch(`${BACKEND}/api/interviews/${selectedInterview.id}`, { headers: getAuthHeaders() })
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (!active || !data) return;
+        setInterviewerNotesState(data.interviewerNotes || '');
+        setInterviewerRatingState(Number(data.interviewerRating) || 0);
+        setDecision(data.decision || 'pending');
+        setRubricScoresState(data.rubricScores || { problemSolving: 0, codeQuality: 0, architecture: 0, communication: 0 });
+        notesDirtyRef.current = false;
+      })
+      .catch(() => {});
+
+    return () => { active = false; };
+  }, [selectedInterview?.id]);
 
   // Connect proctor socket for interviewer
   useEffect(() => {
@@ -527,13 +609,9 @@ export default function App() {
         const pSock = io(`${BACKEND}/proctor`);
         proctorSocketRef.current = pSock;
 
-        pSock.on('connect', () => {
-          console.log('[PROCTOR] Connected to proctor namespace');
-        });
-
         pSock.on('global_proctor_alert', (alert) => {
           setGlobalIncidents(prev => [alert, ...prev].slice(0, 60));
-          if (alert.roomId && alert.trustScore !== undefined) {
+          if (alert?.roomId && alert?.trustScore !== undefined) {
             setAllCandidates(prev => prev.map(c =>
               String(c.interview_id) === String(alert.roomId)
                 ? { ...c, trust_score: alert.trustScore }
@@ -548,50 +626,42 @@ export default function App() {
       if (selectedInterview?.id) {
         pSock.emit('join_room', String(selectedInterview.id));
 
-        const handleAnswerUpdated = ({ questionIndex, questionId, answer }) => {
-          setCandidateLiveCode(answer || '');
-          const resolvedIndex = Number.isInteger(questionIndex) ? questionIndex : 0;
-          setCodeAnswers(prev => ({ ...prev, [resolvedIndex]: answer }));
+        const handleAnswerUpdated = ({ answer }) => {
+          setCandidateLiveCode(typeof answer === 'string' ? answer : '');
         };
 
         const handleScoreUpdate = ({ score }) => {
-          setSelectedInterview(prev => prev ? { ...prev, trust_score: score } : null);
-          setAllCandidates(prev => prev.map(c => c.interview_id === selectedInterview.id ? { ...c, trust_score: score } : c));
+          if (typeof score !== 'number' || !Number.isFinite(score)) return;
+          const clamped = Math.min(100, Math.max(0, score));
+          setSelectedInterview(prev => prev ? { ...prev, trust_score: clamped } : null);
+          setAllCandidates(prev => prev.map(c =>
+            String(c.interview_id) === String(selectedInterview.id) ? { ...c, trust_score: clamped } : c
+          ));
+        };
+
+        const handleTerminated = ({ roomId }) => {
+          if (!roomId || String(roomId) !== String(selectedInterview.id)) return;
+          setSelectedInterview(prev => prev ? { ...prev, status: 'terminated' } : null);
+          setAllCandidates(prev => prev.map(c =>
+            String(c.interview_id) === String(roomId) ? { ...c, status: 'terminated' } : c
+          ));
         };
 
         pSock.on('answer_updated', handleAnswerUpdated);
         pSock.on('score_update', handleScoreUpdate);
-
-        // Connect chat socket as well
-        if (chatSocketRef.current) chatSocketRef.current.disconnect();
-        const cSock = io(`${BACKEND}/chat`);
-        chatSocketRef.current = cSock;
-        cSock.emit('join_room', String(selectedInterview.id));
-        cSock.on('new_message', (msg) => {
-          setChatMessages(prev => [...prev, msg]);
-        });
-
-        // Fetch existing chat history
-        fetch(`${BACKEND}/api/interviews/${selectedInterview.id}/chat`)
-          .then(r => r.json())
-          .then(data => { if (Array.isArray(data)) setChatMessages(data); })
-          .catch(() => {});
+        pSock.on('interview_terminated', handleTerminated);
 
         return () => {
           pSock.off('answer_updated', handleAnswerUpdated);
           pSock.off('score_update', handleScoreUpdate);
+          pSock.off('interview_terminated', handleTerminated);
         };
       }
-    } else {
-      if (proctorSocketRef.current) {
-        proctorSocketRef.current.disconnect();
-        proctorSocketRef.current = null;
-      }
-      if (chatSocketRef.current) {
-        chatSocketRef.current.disconnect();
-        chatSocketRef.current = null;
-      }
+    } else if (proctorSocketRef.current) {
+      proctorSocketRef.current.disconnect();
+      proctorSocketRef.current = null;
     }
+    return undefined;
   }, [view, selectedInterview?.id]);
 
   // ── Auth Handling ──────────────────────────────────────────────────────────
@@ -602,34 +672,76 @@ export default function App() {
       if (isRegistering) {
         const endpoint = loginRole === 'interviewer' ? `${BACKEND}/api/interviewers` : `${BACKEND}/api/candidates`;
         const body = loginRole === 'interviewer'
-          ? { username, password, fullname, email, phone, company, job_title: jobTitle, department, linkedIn }
+          ? { username, password, fullname, email, phone, company, job_title: jobTitle }
           : { username, password, fullname, email, phone };
         const res = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-        if (!res.ok) { const d = await res.json(); setError(d.error || 'Registration failed'); setIsLoading(false); return; }
+        if (!res.ok) {
+          const d = await res.json().catch(() => ({}));
+          setError(friendlyHttpError(res.status, d.error || 'Registration failed. Please check your details.'));
+          setIsLoading(false);
+          return;
+        }
         const user = await res.json();
         completeLogin(user);
       } else {
         const res = await fetch(`${BACKEND}/api/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) });
-        if (!res.ok) { setError('Invalid credentials. Please verify your credentials.'); setIsLoading(false); return; }
+        if (!res.ok) {
+          setError(friendlyHttpError(res.status, 'Invalid username or password. Please try again.'));
+          setIsLoading(false);
+          return;
+        }
         const user = await res.json();
-        if (user.role !== loginRole) { setError(`This account is configured as a ${user.role}.`); setIsLoading(false); return; }
+        if (user.role !== loginRole) { setError(`This account is registered as a ${user.role}.`); setIsLoading(false); return; }
         completeLogin(user);
       }
-    } catch { setError('Cannot connect to backend server on port 5000.'); }
+    } catch { setError('Unable to reach the server. Please check your connection and try again.'); }
     setIsLoading(false);
   };
 
   const completeLogin = (user) => {
-    setCurrentUser(user);
-    setView(user.role);
+    const safeUser = {
+      id: user.id || user._id,
+      _id: user._id || user.id,
+      username: user.username,
+      role: user.role,
+      fullname: user.fullname,
+      email: user.email,
+      company: user.company,
+      job_title: user.job_title || user.jobTitle,
+      jobTitle: user.jobTitle || user.job_title,
+      department: user.department,
+      interview_id: user.interview_id || user.interviewId || null,
+      interviewId: user.interviewId || user.interview_id || null,
+      jobRole: user.jobRole || '',
+      questions: Array.isArray(user.questions) ? user.questions : []
+    };
+    setCurrentUser(safeUser);
+    try {
+      localStorage.setItem('proctorai_user', JSON.stringify(safeUser));
+      if (user.token) localStorage.setItem('proctorai_token', user.token);
+    } catch {}
+    setView(safeUser.role);
     setUsername(''); setPassword('');
     setFullname(''); setEmail(''); setCompany(''); setJobTitle('');
   };
 
   const handleLogout = () => {
+    const token = getStoredToken();
+    if (token) {
+      fetch(`${BACKEND}/api/logout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` }
+      }).catch(() => {});
+    }
     setCurrentUser(null); setView('landing'); setSelectedInterview(null); setLaunchStatus('idle');
-    if (proctorSocketRef.current) proctorSocketRef.current.disconnect();
-    if (chatSocketRef.current) chatSocketRef.current.disconnect();
+    try {
+      localStorage.removeItem('proctorai_user');
+      localStorage.removeItem('proctorai_token');
+    } catch {}
+    if (proctorSocketRef.current) {
+      proctorSocketRef.current.disconnect();
+      proctorSocketRef.current = null;
+    }
   };
 
   // ── Candidate Session Launch Handlers ──────────────────────────────────────
@@ -667,94 +779,111 @@ export default function App() {
     }
     try {
       const res = await fetch(`${BACKEND}/api/candidates`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: newCandidateName, password: newCandidatePass, fullname: newCandidateFullname, email: newCandidateEmail })
+        method: 'POST', headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ username: newCandidateName.trim(), password: newCandidatePass, fullname: newCandidateFullname.trim(), email: newCandidateEmail.trim(), jobRole: newCandidateJobRole.trim() || 'Software Engineer' })
       });
-      if (!res.ok) { const d = await res.json(); addToast(d.error || 'Failed to create candidate', 'error'); return; }
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        addToast(friendlyHttpError(res.status, d.error || 'Failed to register candidate.'), 'error');
+        return;
+      }
       const candidate = await res.json();
 
-      await fetch(`${BACKEND}/api/interviews`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ candidateId: candidate._id || candidate.id, interviewerId: currentUser?._id, jobRole: newCandidateJobRole, status: 'active' })
-      });
+      // POST /api/candidates auto-creates an active interview; only create one if missing
+      if (!candidate.interview_id && !candidate.interviewId) {
+        await fetch(`${BACKEND}/api/interviews`, {
+          method: 'POST', headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ candidateId: candidate._id || candidate.id, interviewerId: currentUser?._id, jobRole: newCandidateJobRole.trim() || 'Software Engineer', status: 'active' })
+        });
+      }
 
-      addToast(`Candidate ${newCandidateName} registered`, 'success');
+      addToast(`Candidate ${newCandidateName.trim()} registered`, 'success');
       setIsAddCandidateOpen(false);
       setNewCandidateName(''); setNewCandidateFullname(''); setNewCandidateEmail(''); setNewCandidatePass('');
       fetchCandidates();
-    } catch { addToast('Server error while registering candidate', 'error'); }
+    } catch { addToast('Unable to register candidate right now. Please try again.', 'error'); }
   };
 
   const handleDeleteCandidate = async (id, name) => {
     const ok = await showConfirm(`Delete candidate "${name}" and all associated session logs?`);
     if (!ok) return;
-    const res = await fetch(`${BACKEND}/api/candidates/${id}`, { method: 'DELETE' });
-    if (res.ok) {
-      addToast('Candidate deleted successfully', 'success');
-      fetchCandidates();
-      if (selectedInterview?.candidate_id === id) setSelectedInterview(null);
+    try {
+      const res = await fetch(`${BACKEND}/api/candidates/${id}`, { method: 'DELETE', headers: getAuthHeaders() });
+      if (res.ok) {
+        addToast('Candidate deleted successfully', 'success');
+        fetchCandidates();
+        if (selectedInterview?.candidate_id === id) setSelectedInterview(null);
+      } else {
+        const d = await res.json().catch(() => ({}));
+        addToast(friendlyHttpError(res.status, d.error || 'Failed to delete candidate.'), 'error');
+      }
+    } catch {
+      addToast('Unable to delete candidate. Please check your connection.', 'error');
     }
   };
 
   const handleActivateInterview = async (interviewId) => {
-    const res = await fetch(`${BACKEND}/api/interviews/${interviewId}/activate`, { method: 'POST' });
-    if (res.ok) { addToast('Interview activated', 'success'); fetchCandidates(); }
-  };
-
-  // ── Save Notes (debounced) ─────────────────────────────────────────────────
-  const saveNotes = async () => {
-    if (!selectedInterview?.id) return;
-    setIsSavingNotes(true);
-    await fetch(`${BACKEND}/api/interviews/${selectedInterview.id}/notes`, {
-      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ interviewerNotes, interviewerRating, decision, rubricScores })
-    });
-    setIsSavingNotes(false);
-  };
-
-  useEffect(() => {
-    if (!selectedInterview?.id) return;
-    if (notesTimerRef.current) clearTimeout(notesTimerRef.current);
-    notesTimerRef.current = setTimeout(saveNotes, 1200);
-    return () => clearTimeout(notesTimerRef.current);
-  }, [interviewerNotes, interviewerRating, decision, rubricScores]);
-
-  // ── Send Warning to Candidate ──────────────────────────────────────────────
-  const handleSendCandidateWarning = (warningText) => {
-    if (proctorSocketRef.current && selectedInterview?.id) {
-      proctorSocketRef.current.emit('anomaly_alert', {
-        roomId: selectedInterview.id,
-        event: 'dependency_error',
-        severity: 'medium',
-        details: `Interviewer Notice: ${warningText}`
-      });
-      addToast(`Broadcasted: "${warningText}"`, 'info');
+    if (!interviewId) return;
+    try {
+      const res = await fetch(`${BACKEND}/api/interviews/${interviewId}/activate`, { method: 'POST', headers: getAuthHeaders() });
+      if (res.ok) {
+        addToast('Interview activated', 'success');
+        fetchCandidates();
+      } else {
+        const d = await res.json().catch(() => ({}));
+        addToast(friendlyHttpError(res.status, d.error || 'Failed to activate interview.'), 'error');
+      }
+    } catch {
+      addToast('Unable to activate interview. Please check your connection.', 'error');
     }
   };
+
+  // ── Save Notes (debounced, only when user modifies notes/rubric) ───────────
+  const saveNotes = useCallback(async (interviewIdOverride = null) => {
+    const targetId = interviewIdOverride || selectedInterview?.id;
+    if (!targetId) return;
+    try {
+      await fetch(`${BACKEND}/api/interviews/${targetId}/notes`, {
+        method: 'PATCH', headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ interviewerNotes, interviewerRating, decision, rubricScores })
+      });
+      notesDirtyRef.current = false;
+    } catch {}
+  }, [selectedInterview?.id, interviewerNotes, interviewerRating, decision, rubricScores]);
+
+  useEffect(() => {
+    const targetId = selectedInterview?.id;
+    if (!targetId || !notesDirtyRef.current) return undefined;
+    if (notesTimerRef.current) clearTimeout(notesTimerRef.current);
+    notesTimerRef.current = setTimeout(() => {
+      saveNotes(targetId);
+    }, 1200);
+    return () => {
+      if (notesTimerRef.current) {
+        clearTimeout(notesTimerRef.current);
+        notesTimerRef.current = null;
+      }
+    };
+  }, [selectedInterview?.id, interviewerNotes, interviewerRating, decision, rubricScores, saveNotes]);
 
   const handleSendProctorWarning = async (candidate, warningText) => {
     const interviewId = candidate.interview_id || candidate.id || selectedInterview?.id;
     if (!interviewId) return;
 
-    // 1. Emit via socket
-    if (proctorSocketRef.current) {
-      proctorSocketRef.current.emit('send_warning', {
-        roomId: String(interviewId),
-        message: warningText,
-        warningType: 'PROCTOR_WARNING'
-      });
-    }
-
-    // 2. Persist to backend database
+    // Persist via REST endpoint once (backend saves log and broadcasts via Socket.IO)
     try {
-      await fetch(`${BACKEND}/api/interviews/${interviewId}/warning`, {
+      const res = await fetch(`${BACKEND}/api/interviews/${interviewId}/warning`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ message: warningText, warningType: 'PROCTOR_WARNING' })
       });
-      addToast(`Warning delivered to ${candidate.candidate_name || candidate.fullname}`, 'warning');
-    } catch (err) {
-      console.warn('Backend warning persistence error:', err);
+      if (res.ok) {
+        addToast(`Warning delivered to ${candidate.candidate_name || candidate.fullname}`, 'warning');
+      } else {
+        addToast('Unable to send warning. Please try again.', 'error');
+      }
+    } catch {
+      addToast('Unable to send warning. Please check your connection.', 'error');
     }
   };
 
@@ -762,22 +891,11 @@ export default function App() {
     const interviewId = candidate.interview_id || candidate.id || selectedInterview?.id;
     if (!interviewId) return;
 
-    // 1. Emit via socket
-    if (proctorSocketRef.current) {
-      proctorSocketRef.current.emit('flag_incident', {
-        roomId: String(interviewId),
-        tag: incidentData.tag,
-        severity: incidentData.severity,
-        details: incidentData.details,
-        penalty: incidentData.penalty
-      });
-    }
-
-    // 2. Persist to backend
+    // Persist via REST endpoint once (backend saves log, deducts penalty once, and broadcasts via Socket.IO)
     try {
       const res = await fetch(`${BACKEND}/api/interviews/${interviewId}/incident`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(incidentData)
       });
       if (res.ok) {
@@ -792,30 +910,28 @@ export default function App() {
             setSelectedInterview(prev => prev ? { ...prev, trust_score: d.updatedScore } : null);
           }
         }
+        addToast(`Incident flagged: ${incidentData.tag}`, 'error');
+      } else {
+        addToast('Unable to flag incident. Please try again.', 'error');
       }
-      addToast(`Incident flagged: ${incidentData.tag}`, 'error');
-    } catch (err) {
-      console.warn('Backend flag incident error:', err);
+    } catch {
+      addToast('Unable to flag incident. Please check your connection.', 'error');
     }
   };
 
   const handleTerminateFromMonitoring = async (interviewId, reason, decisionChoice = 'reject') => {
     try {
+      // Backend REST endpoint persists termination and emits interview_terminated via Socket.IO
       const res = await fetch(`${BACKEND}/api/interviews/${interviewId}/terminate`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ reason, decision: decisionChoice })
       });
       if (res.ok) {
-        if (proctorSocketRef.current) {
-          proctorSocketRef.current.emit('terminate_interview', {
-            roomId: String(interviewId),
-            reason,
-            decision: decisionChoice
-          });
-        }
         addToast('Interview session terminated.', 'error');
         fetchCandidates();
+      } else {
+        addToast('Failed to terminate session.', 'error');
       }
     } catch {
       addToast('Error terminating session.', 'error');
@@ -883,7 +999,7 @@ export default function App() {
     const techSubScore = Math.round(((avgCorrectness * 0.4) + (avgEfficiency * 0.3) + (avgQuality * 0.3)) * 10);
     const overallScore = Math.round((techSubScore * 0.7) + (normScore * 0.3));
 
-    let technicalLevel = "Mid-Level";
+    let technicalLevel;
     if (overallScore >= 88) technicalLevel = "Senior";
     else if (overallScore >= 78) technicalLevel = "Mid-Senior";
     else if (overallScore >= 65) technicalLevel = "Mid-Level";
@@ -914,19 +1030,23 @@ export default function App() {
     };
   };
 
-  // ── AI Evaluation (Hybrid: Gemini 2.5 Flash if key configured, Smart Synthesis Engine fallback) ──
+  // ── AI Evaluation (Hybrid live / automated fallback) ─────────────────────────
   const runAiEvaluation = async () => {
     if (!selectedInterview?.id) return;
     setIsEvaluating(true);
     try {
       let interview = {};
       try {
-        const interviewRes = await fetch(`${BACKEND}/api/interviews/${selectedInterview.id}`);
+        const interviewRes = await fetch(`${BACKEND}/api/interviews/${selectedInterview.id}`, { headers: getAuthHeaders() });
         if (interviewRes.ok) interview = await interviewRes.json();
       } catch {}
 
-      const submissions = JSON.parse(interview.codeSubmissions || "{}");
-      const qList = interview.questions || [];
+      let submissions = {};
+      try {
+        const parsed = JSON.parse(interview.codeSubmissions || "{}");
+        submissions = parsed && typeof parsed === 'object' ? parsed : {};
+      } catch {}
+      const qList = Array.isArray(interview.questions) ? interview.questions : [];
       const currentCandidate = allCandidates.find(c => c.interview_id === selectedInterview.id) || selectedInterview;
 
       const evalPayload = {
@@ -944,37 +1064,37 @@ export default function App() {
 
       let data = null;
 
-      // 1. First attempt backend endpoint
+      // 1. Primary evaluation endpoint
       try {
         const res = await fetch(`${BACKEND}/api/ai/evaluate`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: getAuthHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify(evalPayload)
         });
         if (res.ok) data = await res.json();
-      } catch (backendErr) {
-        console.warn("Backend evaluation call failed:", backendErr);
+      } catch {
+        // Fall through to secondary route
       }
 
-      // 2. If backend missing or failed, attempt Vercel serverless route
+      // 2. Secondary serverless route
       if (!data?.success) {
         try {
-          const vercelRes = await fetch("/api/ai/evaluate", {
+          const fallbackRes = await fetch("/api/ai/evaluate", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(evalPayload)
           });
-          if (vercelRes.ok) data = await vercelRes.json();
-        } catch (vercelErr) {
-          console.warn("Vercel serverless evaluation call failed:", vercelErr);
+          if (fallbackRes.ok) data = await fallbackRes.json();
+        } catch {
+          // Fall through to local automated evaluation
         }
       }
 
-      // 3. Fallback to client-side smart synthesis engine if network calls unavailable
+      // 3. Local automated evaluation fallback if network routes are unavailable
       if (!data?.success || !data?.evaluation) {
         data = {
           success: true,
-          source: "smart_synthesis_engine",
+          source: "standard",
           evaluation: generateClientSmartEvaluation(evalPayload)
         };
       }
@@ -982,56 +1102,55 @@ export default function App() {
       if (data?.evaluation) {
         setAiEvalResult(data.evaluation);
         setShowAiEval(true);
-        const engineLabel = data.source === "gemini"
-          ? "Google Gemini 2.5 Flash"
-          : "Smart Synthesis Engine (Zero Setup)";
-        addToast(`AI Evaluation ready! (${engineLabel})`, "success");
+        const engineLabel = data.source === "live" || data.source === "gemini"
+          ? "Live AI"
+          : "Automated Assessment";
+        addToast(`Evaluation ready (${engineLabel})`, "success");
       } else {
-        addToast("AI evaluation could not be completed.", "warning");
+        addToast("Evaluation could not be completed.", "warning");
       }
-    } catch (err) {
-      console.error("runAiEvaluation exception:", err);
-      addToast("Evaluation error occurred", "error");
+    } catch {
+      addToast("Unable to complete evaluation right now.", "error");
     } finally {
       setIsEvaluating(false);
     }
   };
 
-  // ── AI Follow-up Co-Pilot (Hybrid: Gemini if key configured, Smart Engine fallback) ──
+  // ── AI Follow-up Co-Pilot ──────────────────────────────────────────────────
   const getAiFollowups = async () => {
     if (!selectedInterview?.id) return;
     setIsLoadingFollowups(true);
     try {
       const currentCandidate = allCandidates.find(c => c.interview_id === selectedInterview.id) || selectedInterview;
       const payload = {
-        question: liveQuestionTitle || "Current technical coding exercise",
+        question: 'Current technical coding exercise',
         candidateAnswer: candidateLiveCode || "Code solution in progress",
         jobRole: currentCandidate.role || currentCandidate.job_role || "Software Engineer"
       };
 
       let data = null;
 
-      // 1. Attempt backend
+      // 1. Primary endpoint
       try {
         const res = await fetch(`${BACKEND}/api/ai/suggest-followup`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: getAuthHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify(payload)
         });
         if (res.ok) data = await res.json();
-      } catch (err) {
-        console.warn("Backend followup error:", err);
+      } catch {
+        // Fall through to secondary route
       }
 
-      // 2. Attempt Vercel route
+      // 2. Secondary serverless route
       if (!data?.success) {
         try {
-          const vercelRes = await fetch("/api/ai/suggest-followup", {
+          const fallbackRes = await fetch("/api/ai/suggest-followup", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload)
           });
-          if (vercelRes.ok) data = await vercelRes.json();
+          if (fallbackRes.ok) data = await fallbackRes.json();
         } catch {}
       }
 
@@ -1069,44 +1188,44 @@ export default function App() {
 
       let data = null;
 
-      // 1. First attempt backend endpoint
+      // 1. Primary question generator endpoint
       try {
         const res = await fetch(`${BACKEND}/api/ai/generate-questions`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify(payload)
         });
         if (res.ok) {
           data = await res.json();
         }
-      } catch (backendErr) {
-        console.warn('Backend question generator call failed:', backendErr);
+      } catch {
+        // Fall through to secondary route
       }
 
-      // 2. If backend missing or failed, attempt Vercel serverless route
+      // 2. Secondary serverless route
       if (!data?.success || !Array.isArray(data?.questions) || data.questions.length === 0) {
         try {
-          const vercelRes = await fetch('/api/ai/generate-questions', {
+          const fallbackRes = await fetch('/api/ai/generate-questions', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
           });
-          if (vercelRes.ok) {
-            const vercelData = await vercelRes.json();
-            if (vercelData?.success && Array.isArray(vercelData?.questions) && vercelData.questions.length > 0) {
-              data = vercelData;
+          if (fallbackRes.ok) {
+            const fallbackData = await fallbackRes.json();
+            if (fallbackData?.success && Array.isArray(fallbackData?.questions) && fallbackData.questions.length > 0) {
+              data = fallbackData;
             }
           }
-        } catch (vercelErr) {
-          console.warn('Vercel serverless question generator call failed:', vercelErr);
+        } catch {
+          // Fall through to curated fallback set
         }
       }
 
-      // 3. Fallback to client-side Smart Question Engine (Zero Setup / Instant)
+      // 3. Curated fallback questions when remote routes are unavailable
       if (!data?.success || !Array.isArray(data?.questions) || data.questions.length === 0) {
         data = {
           success: true,
-          source: 'smart_synthesis_engine',
+          source: 'standard',
           questions: [
             {
               title: 'Container With Most Water',
@@ -1140,19 +1259,27 @@ export default function App() {
       }
 
       if (data?.success && Array.isArray(data.questions) && data.questions.length > 0) {
+        const savedQuestions = [];
         for (const q of data.questions) {
           try {
-            await fetch(`${BACKEND}/api/questions`, {
+            const createRes = await fetch(`${BACKEND}/api/questions`, {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
               body: JSON.stringify(q)
             });
+            if (createRes.ok) {
+              const created = await createRes.json();
+              savedQuestions.push(created);
+            }
           } catch {}
         }
-        // Update local questions state so new questions appear immediately in Question Bank
-        setQuestions(prev => [...data.questions, ...prev]);
-        const sourceNotice = data?.source === 'gemini' ? ' (Google Gemini 2.5 Flash)' : ' (Smart Engine - Zero Setup)';
-        addToast(`Generated & added ${data.questions.length} technical questions!${sourceNotice}`, 'success');
+        if (savedQuestions.length > 0) {
+          setQuestions(prev => [...savedQuestions, ...prev]);
+        } else {
+          const withTempIds = data.questions.map((q, idx) => ({ ...q, _id: q._id || `temp-${Date.now()}-${idx}` }));
+          setQuestions(prev => [...withTempIds, ...prev]);
+        }
+        addToast(`Generated and added ${data.questions.length} technical questions.`, 'success');
       } else {
         addToast('Could not generate technical questions at this time.', 'warning');
       }
@@ -1170,73 +1297,24 @@ export default function App() {
     try {
       const fullReason = extraNotes ? `${reasonCategory}: ${extraNotes}` : reasonCategory;
       const res = await fetch(`${BACKEND}/api/interviews/${selectedInterview.id}/terminate`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        method: 'POST', headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ reason: fullReason, decision: decisionChoice })
       });
       if (res.ok) {
-        if (proctorSocketRef.current) {
-          proctorSocketRef.current.emit('terminate_interview', {
-            roomId: selectedInterview.id,
-            reason: fullReason,
-            decision: decisionChoice
-          });
-        }
+        // Backend REST endpoint persists termination and emits interview_terminated via Socket.IO
         addToast('Interview concluded and archived successfully.', 'success');
         setSelectedInterview(prev => prev ? { ...prev, status: 'terminated' } : null);
         setAllCandidates(prev => prev.map(c => c.interview_id === selectedInterview.id ? { ...c, status: 'terminated' } : c));
         setShowTerminateModal(false);
         fetchCandidates();
       } else {
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         addToast(data.error || 'Failed to terminate interview', 'error');
       }
     } catch {
       addToast('Network error while terminating session', 'error');
     } finally {
       setIsTerminating(false);
-    }
-  };
-
-  // ── Send Live Question ─────────────────────────────────────────────────────
-  const handleSendLiveQuestion = async (customQ = null) => {
-    if (!selectedInterview?.id) return;
-    const qData = customQ || {
-      title: liveQuestionTitle,
-      description: liveQuestionDesc,
-      type: liveQuestionType,
-      difficulty: liveQuestionDifficulty,
-      topic: 'Live Coding'
-    };
-
-    if (!qData.title || !qData.description) {
-      addToast('Please enter title and description', 'warning');
-      return;
-    }
-
-    setIsSendingQuestion(true);
-    try {
-      const res = await fetch(`${BACKEND}/api/interviews/${selectedInterview.id}/ask-question`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(qData)
-      });
-      const data = await res.json();
-      if (res.ok) {
-        if (proctorSocketRef.current) {
-          proctorSocketRef.current.emit('assign_question', {
-            roomId: selectedInterview.id,
-            question: data.question
-          });
-        }
-        addToast(`Sent "${qData.title}" to candidate terminal!`, 'success');
-        setLiveQuestionTitle(''); setLiveQuestionDesc('');
-        setShowQuestionBankPicker(false);
-      } else {
-        addToast(data.error || 'Failed to send question', 'error');
-      }
-    } catch {
-      addToast('Error sending question', 'error');
-    } finally {
-      setIsSendingQuestion(false);
     }
   };
 
@@ -1264,7 +1342,7 @@ export default function App() {
 
       const res = await fetch(`${BACKEND}/api/interviews/${targetCandidateId}/assign-question`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           questionId: sendModalQuestion._id || sendModalQuestion.id,
           title: sendModalQuestion.title,
@@ -1305,17 +1383,26 @@ export default function App() {
     setIsRunningCode(true); setCodeOutput(null); setCodeOutputError(false);
     try {
       const res = await fetch(`${BACKEND}/api/run-code`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: candidateLiveCode, language: candidateLiveLang })
+        method: 'POST', headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ code: candidateLiveCode, language: 'javascript' })
       });
-      const data = await res.json();
-      setCodeOutput(data.output || 'Execution completed with no output.');
-      setCodeOutputError(!data.success);
+      const data = await res.json().catch(() => ({}));
+      const stdout = data.output ?? data.stdout ?? '';
+      const stderr = data.stderr ?? data.compile_output ?? data.error ?? data.message ?? '';
+      const statusFailed = data.status && typeof data.status.id === 'number' && data.status.id !== 3;
+      const isErr = !res.ok || data.success === false || Boolean(statusFailed) || (Boolean(stderr) && !stdout);
+      if (stdout && stderr) {
+        setCodeOutput(`${stdout}\n\n[stderr]\n${stderr}`);
+      } else {
+        setCodeOutput(stdout || stderr || 'Execution completed with no output.');
+      }
+      setCodeOutputError(isErr);
     } catch {
       setCodeOutput('Execution error: Could not reach code execution runtime.');
       setCodeOutputError(true);
+    } finally {
+      setIsRunningCode(false);
     }
-    setIsRunningCode(false);
   };
 
   // ── Question Bank CRUD ────────────────────────────────────────────────────
@@ -1331,7 +1418,7 @@ export default function App() {
       const url = isEdit ? `${BACKEND}/api/questions/${editingQuestion._id}` : `${BACKEND}/api/questions`;
       const method = isEdit ? 'PUT' : 'POST';
       const res = await fetch(url, {
-        method, headers: { 'Content-Type': 'application/json' },
+        method, headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(body)
       });
       if (res.ok) {
@@ -1340,7 +1427,8 @@ export default function App() {
         setQBankView('list');
         fetchQuestions();
       } else {
-        addToast('Failed to save question', 'warning');
+        const errData = await res.json().catch(() => ({}));
+        addToast(errData.error || 'Failed to save question', 'warning');
       }
     } catch { addToast('Error saving question', 'error'); }
   };
@@ -1360,8 +1448,23 @@ export default function App() {
   const handleDeleteQuestion = async (q) => {
     const ok = await showConfirm(`Delete question "${q.title}"?`);
     if (!ok) return;
-    const res = await fetch(`${BACKEND}/api/questions/${q._id}`, { method: 'DELETE' });
-    if (res.ok) { addToast('Question deleted', 'success'); fetchQuestions(); }
+    if (!q._id || String(q._id).startsWith('temp-')) {
+      setQuestions(prev => prev.filter(item => item !== q));
+      addToast('Question removed', 'success');
+      return;
+    }
+    try {
+      const res = await fetch(`${BACKEND}/api/questions/${q._id}`, { method: 'DELETE', headers: getAuthHeaders() });
+      if (res.ok) {
+        addToast('Question deleted', 'success');
+        fetchQuestions();
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        addToast(errData.error || 'Failed to delete question', 'error');
+      }
+    } catch {
+      addToast('Network error deleting question', 'error');
+    }
   };
 
   const resetQuestionForm = () => {
@@ -1377,12 +1480,8 @@ export default function App() {
                           (c.job_role || '').toLowerCase().includes(searchQuery.toLowerCase());
       const matchStatus = filterStatus === 'all' || c.status === filterStatus;
       return matchSearch && matchStatus;
-    }).sort((a, b) => {
-      if (sortBy === 'name') return (a.candidate_name || '').localeCompare(b.candidate_name || '');
-      if (sortBy === 'score') return (b.trust_score || 100) - (a.trust_score || 100);
-      return new Date(b.date || 0) - new Date(a.date || 0);
-    });
-  }, [allCandidates, searchQuery, filterStatus, sortBy]);
+    }).sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
+  }, [allCandidates, searchQuery, filterStatus]);
 
   const processedQuestions = useMemo(() => {
     return questions.filter(q => {
@@ -1445,7 +1544,7 @@ export default function App() {
           <div style={{ maxWidth: 640, marginBottom: 40 }}>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '4px 12px', borderRadius: 9999, background: 'var(--primary-light)', border: '1px solid var(--primary-border)', color: 'var(--primary)', fontSize: 12, fontWeight: 600, marginBottom: 16 }}>
               <Sparkles size={13} />
-              <span>Next-Gen Technical Interview Platform</span>
+              <span>Enterprise Technical Interview Platform</span>
             </div>
             <h1 style={{ fontSize: 'clamp(32px, 5vw, 44px)', fontWeight: 800, color: 'var(--text-primary)', letterSpacing: '-0.03em', lineHeight: 1.2, margin: '0 0 16px' }}>
               Conduct Seamless Technical Interviews with Integrity
@@ -1551,6 +1650,7 @@ export default function App() {
                   required
                   value={password}
                   onChange={e => setPassword(e.target.value)}
+                  minLength={isRegistering ? 6 : undefined}
                   placeholder="••••••••"
                   className="form-input"
                   style={{ paddingRight: 36 }}
@@ -1691,8 +1791,8 @@ export default function App() {
             {launchStatus === 'launched' && (
               <div style={{
                 display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8,
-                padding: '10px 14px', background: 'rgba(16, 185, 129, 0.1)', borderRadius: 8,
-                color: '#10b981', fontSize: 12, fontWeight: 600, marginBottom: 16
+                padding: '10px 14px', background: 'var(--success-bg)', border: '1px solid var(--success-border)', borderRadius: 8,
+                color: 'var(--success)', fontSize: 12, fontWeight: 600, marginBottom: 16
               }}>
                 <Check size={14} />
                 <span>Launch command sent. If the desktop app didn't open automatically, please open the ProctorAI Desktop App on your PC.</span>
@@ -1772,9 +1872,11 @@ export default function App() {
                 </div>
               </div>
               <button
+                type="button"
                 onClick={() => setSendModalQuestion(null)}
                 className="btn btn-ghost btn-icon btn-sm"
                 disabled={isAssigningToCandidate}
+                aria-label="Close modal"
               >
                 <X size={15} />
               </button>
@@ -1808,7 +1910,7 @@ export default function App() {
                 </label>
                 {allCandidates.length === 0 ? (
                   <div style={{ padding: 12, borderRadius: 8, background: 'var(--warning-bg)', border: '1px solid var(--warning-border)', color: 'var(--warning)', fontSize: 12 }}>
-                    ⚠️ No candidate records found. Please create a candidate first in the Candidates section.
+                    No candidate records found. Please create a candidate first in the Candidates section.
                   </div>
                 ) : (
                   <select
@@ -1821,8 +1923,8 @@ export default function App() {
                     {allCandidates.map(c => {
                       const isLive = c.status === 'in_progress' || c.status === 'active';
                       return (
-                        <option key={c.interview_id} value={c.interview_id}>
-                          {c.fullname || c.candidate_name} ({c.role || 'Software Engineer'}) {isLive ? '🟢 [LIVE SESSION]' : `[${c.status}]`}
+                        <option key={c.interview_id || c.candidate_id} value={c.interview_id || ''}>
+                          {c.fullname || c.candidate_name} ({c.job_role || c.role || 'Software Engineer'}) {isLive ? '[LIVE]' : `[${c.status || 'scheduled'}]`}
                         </option>
                       );
                     })}
@@ -1876,22 +1978,22 @@ export default function App() {
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                 <Sparkles size={18} style={{ color: 'var(--primary)' }} />
                 <h3 style={{ fontSize: 16, fontWeight: 700, margin: 0, color: 'var(--text-primary)' }}>AI Proctoring & Code Evaluation</h3>
-                {aiEvalResult?.source === 'gemini' ? (
+                {aiEvalResult?.source === 'live' || aiEvalResult?.source === 'gemini' ? (
                   <span className="badge badge-active" style={{ fontSize: 10, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                    <Sparkles size={10} /> Google Gemini 2.5 Flash
+                    <Sparkles size={10} /> Live AI Assessment
                   </span>
                 ) : (
                   <span className="badge badge-primary" style={{ fontSize: 10, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                    <Cpu size={10} /> Smart AI Engine (Zero Setup)
+                    <Cpu size={10} /> Automated Assessment
                   </span>
                 )}
               </div>
-              <button onClick={() => setShowAiEval(false)} className="btn btn-ghost btn-icon btn-sm"><X size={15} /></button>
+              <button type="button" onClick={() => setShowAiEval(false)} className="btn btn-ghost btn-icon btn-sm" aria-label="Close AI evaluation"><X size={15} /></button>
             </div>
             <div style={{ overflowY: 'auto', flex: 1, padding: 24 }}>
               <div style={{ display: 'flex', gap: 20, marginBottom: 20, padding: 18, borderRadius: 10, background: 'var(--bg-elevated)', border: '1px solid var(--border-subtle)' }}>
                 <div style={{ textAlign: 'center', minWidth: 90 }}>
-                  <div style={{ fontSize: 42, fontWeight: 800, color: aiEvalResult.overallScore >= 70 ? 'var(--success)' : aiEvalResult.overallScore >= 50 ? 'var(--warning)' : 'var(--danger)', fontFamily: 'JetBrains Mono', lineHeight: 1 }}>
+                  <div style={{ fontSize: 42, fontWeight: 700, color: aiEvalResult.overallScore >= 70 ? 'var(--success)' : aiEvalResult.overallScore >= 50 ? 'var(--warning)' : 'var(--danger)', fontFamily: "'JetBrains Mono', monospace", lineHeight: 1 }}>
                     {aiEvalResult.overallScore}
                   </div>
                   <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>Score / 100</div>
@@ -1919,7 +2021,7 @@ export default function App() {
                   </div>
                   <p style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.5, margin: 0 }}>{pq.feedback}</p>
                   {pq.aiDetected && (
-                    <span className="badge badge-danger" style={{ marginTop: 8 }}>⚠️ AI-Assisted Code Patterns Flagged</span>
+                    <span className="badge badge-danger" style={{ marginTop: 8 }}>AI-Assisted Code Patterns Flagged</span>
                   )}
                 </div>
               ))}
@@ -1934,7 +2036,7 @@ export default function App() {
           <div className="modal-panel" onClick={e => e.stopPropagation()} style={{ padding: 28 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
               <h3 style={{ fontSize: 16, fontWeight: 700, margin: 0, color: 'var(--text-primary)' }}>Register New Candidate</h3>
-              <button onClick={() => setIsAddCandidateOpen(false)} className="btn btn-ghost btn-icon btn-sm"><X size={15} /></button>
+              <button type="button" onClick={() => setIsAddCandidateOpen(false)} className="btn btn-ghost btn-icon btn-sm" aria-label="Close modal"><X size={15} /></button>
             </div>
             <form onSubmit={handleCreateCandidate} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <div className="form-group">
@@ -1981,39 +2083,38 @@ export default function App() {
           {!isSidebarCollapsed && (
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <div style={{
-                width: 32,
-                height: 32,
-                borderRadius: 8,
-                background: 'linear-gradient(135deg, #6366f1 0%, #4338ca 100%)',
-                boxShadow: '0 2px 8px rgba(99, 102, 241, 0.35)',
+                width: 30,
+                height: 30,
+                borderRadius: 7,
+                background: 'var(--primary)',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
                 color: '#ffffff',
                 flexShrink: 0
               }}>
-                <Shield size={17} />
+                <Shield size={16} />
               </div>
               <div style={{ display: 'flex', flexDirection: 'column' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <span style={{ fontSize: 13, fontWeight: 800, color: 'var(--text-primary)', letterSpacing: '-0.3px', lineHeight: 1.1 }}>ProctorAI</span>
+                  <span style={{ fontSize: 13, fontWeight: 700, color: 'var(--text-primary)', letterSpacing: '-0.2px', lineHeight: 1.1 }}>ProctorAI</span>
                   <span style={{
                     fontSize: 9,
-                    fontWeight: 700,
+                    fontWeight: 600,
                     padding: '1px 5px',
                     borderRadius: 4,
                     background: 'var(--primary-light)',
                     color: 'var(--primary)',
                     border: '1px solid var(--primary-border)',
-                    letterSpacing: '0.4px',
+                    letterSpacing: '0.3px',
                     lineHeight: 1.3
                   }}>
                     WORKSPACE
                   </span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginTop: 2 }}>
-                  <span style={{ width: 5, height: 5, borderRadius: '50%', background: '#10b981', boxShadow: '0 0 6px rgba(16, 185, 129, 0.7)' }} />
-                  <span style={{ fontSize: 10, color: 'var(--text-muted)', letterSpacing: '0.2px' }}>Enterprise Node</span>
+                  <span style={{ width: 5, height: 5, borderRadius: '50%', background: 'var(--success)' }} />
+                  <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>Enterprise Node</span>
                 </div>
               </div>
             </div>
@@ -2057,7 +2158,7 @@ export default function App() {
               {!isSidebarCollapsed && badge > 0 && (
                 <span className={`nav-badge ${id === 'live' ? 'live-pulse' : ''}`}>
                   {id === 'live' && (
-                    <span style={{ width: 5, height: 5, borderRadius: '50%', background: '#10b981', display: 'inline-block', marginRight: 4 }} />
+                    <span style={{ width: 5, height: 5, borderRadius: '50%', background: 'var(--success)', display: 'inline-block', marginRight: 4 }} />
                   )}
                   {badge}
                 </span>
@@ -2143,13 +2244,14 @@ export default function App() {
         {/* Floating Theater Mode Exit Banner */}
         {isTheaterMode && (
           <div className="theater-mode-banner">
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11, fontWeight: 600, color: 'var(--text-secondary)' }}>
-              <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#10b981', boxShadow: '0 0 6px #10b981' }} />
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11, fontWeight: 600, color: '#e2e8f0' }}>
+              <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#34d399' }} />
               Theater Mode Active · 100% Full View
             </span>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>Press Esc to Exit</span>
+              <span style={{ fontSize: 10, color: '#94a3b8' }}>Press Esc to Exit</span>
               <button
+                type="button"
                 onClick={exitTheaterMode}
                 className="btn btn-secondary btn-sm"
                 style={{ padding: '2px 8px', height: 22, fontSize: 10, display: 'inline-flex', alignItems: 'center', gap: 4 }}
@@ -2177,7 +2279,7 @@ export default function App() {
             </span>
             {selectedInterview && activeSection === 'live' && (
               <span className="header-status-pill">
-                <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#10b981', boxShadow: '0 0 6px #10b981' }} />
+                <span style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--success)' }} />
                 <span>Candidate: <strong style={{ color: 'var(--text-primary)' }}>{selectedInterview.candidate_name}</strong></span>
               </span>
             )}
@@ -2185,9 +2287,9 @@ export default function App() {
 
           {/* Global Actions Right */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            {/* Discreet AI Engine Status Pill / Tooltip */}
+            {/* AI Assistant Status Indicator */}
             {aiStatus && (
-              aiStatus.configured ? (
+              (aiStatus.aiEnabled || aiStatus.mode === 'live') ? (
                 <div
                   style={{
                     display: 'inline-flex',
@@ -2199,20 +2301,20 @@ export default function App() {
                     fontFamily: "'JetBrains Mono', monospace",
                     border: '1px solid var(--border-medium)',
                     background: 'var(--bg-card)',
-                    color: 'var(--text-secondary)'
+                    color: 'var(--text-secondary)',
+                    cursor: 'default'
                   }}
-                  title={`Google Gemini AI connected (${aiStatus.model || '2.5 Flash'})`}
+                  title="Live AI assistance is active"
                 >
                   <span
                     style={{
                       width: 6,
                       height: 6,
                       borderRadius: '50%',
-                      backgroundColor: '#10b981',
-                      boxShadow: '0 0 6px rgba(16, 185, 129, 0.6)'
+                      backgroundColor: 'var(--success)'
                     }}
                   />
-                  <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>Gemini</span>
+                  <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>AI</span>
                   <span style={{ color: 'var(--text-muted)' }}>Live</span>
                 </div>
               ) : (
@@ -2227,9 +2329,9 @@ export default function App() {
                     border: '1px solid var(--border-subtle)',
                     background: 'var(--bg-card)',
                     color: 'var(--text-muted)',
-                    cursor: 'help'
+                    cursor: 'default'
                   }}
-                  title="Smart Technical Synthesis Engine Active (Zero Setup / Offline Mode). Optional: configure GEMINI_API_KEY in Render or Vercel for live Gemini 2.5 Flash."
+                  title="Automated assessment assistant is active"
                 >
                   <Cpu size={12} style={{ color: 'var(--primary)' }} />
                   <span style={{ fontSize: 10, fontWeight: 500, color: 'var(--text-muted)' }}>Smart Engine</span>
@@ -2279,7 +2381,7 @@ export default function App() {
                   onClick={handleAiGenerateQuestions}
                   disabled={isAiGeneratingQuestions}
                   className="btn btn-secondary btn-sm"
-                  title="Generate questions using AI synthesis"
+                  title="Generate interview questions automatically"
                 >
                   <Sparkles size={13} style={{ color: 'var(--primary)' }} />
                   <span>{isAiGeneratingQuestions ? 'Generating...' : 'AI Generate'}</span>
@@ -2321,7 +2423,7 @@ export default function App() {
                   display: 'flex', justifyContent: 'space-between', alignItems: 'center'
                 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                    <div style={{ width: 8, height: 8, borderRadius: '50%', background: 'var(--success)', boxShadow: '0 0 8px var(--success)' }} />
+                    <div style={{ width: 8, height: 8, borderRadius: '50%', background: 'var(--success)' }} />
                     <div>
                       <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--text-primary)' }}>
                         {stats.activeSessions} Active Candidate Session{stats.activeSessions > 1 ? 's' : ''} in Progress
@@ -2354,8 +2456,8 @@ export default function App() {
                 </div>
               )}
 
-              {/* KPI Cards Grid */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 14 }}>
+              {/* KPI Cards Grid (3×2 balanced layout) */}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 14 }}>
                 {[
                   { label: 'Active Sessions', val: stats?.activeSessions ?? 0, icon: Activity, color: 'var(--primary)' },
                   { label: 'Total Candidates', val: stats?.totalCandidates ?? allCandidates.length, icon: Users, color: 'var(--info)' },
@@ -2504,6 +2606,7 @@ export default function App() {
                 codeOutputError={codeOutputError}
                 isExecuting={isRunningCode}
                 handleRunCode={runCode}
+                onClearCodeOutput={() => { setCodeOutput(null); setCodeOutputError(false); }}
                 runAiEvaluation={runAiEvaluation}
                 isEvaluating={isEvaluating}
                 aiFollowups={aiFollowups}
@@ -2625,10 +2728,10 @@ export default function App() {
                           <td>
                             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                               <div className="trust-bar-track" style={{ width: 64 }}>
-                                <div className={`trust-bar-fill ${getTrustClass(c.trust_score || 100)}`} style={{ width: `${c.trust_score || 100}%` }} />
+                                <div className={`trust-bar-fill ${getTrustClass(c.trust_score)}`} style={{ width: `${getTrustValue(c.trust_score)}%` }} />
                               </div>
-                              <span style={{ fontSize: 12, fontWeight: 800, fontFamily: 'JetBrains Mono', color: getTrustColor(c.trust_score || 100) }}>
-                                {Math.round(c.trust_score || 100)}%
+                              <span style={{ fontSize: 12, fontWeight: 700, fontFamily: "'JetBrains Mono', monospace", color: getTrustColor(c.trust_score) }}>
+                                {Math.round(getTrustValue(c.trust_score))}%
                               </span>
                             </div>
                           </td>
@@ -2740,7 +2843,7 @@ export default function App() {
                     onClick={handleAiGenerateQuestions}
                     disabled={isAiGeneratingQuestions}
                     className="btn btn-secondary btn-sm"
-                    title="Generate questions with AI Engine"
+                    title="Generate interview questions automatically"
                   >
                     <Sparkles size={13} style={{ color: 'var(--primary)' }} />
                     <span>{isAiGeneratingQuestions ? 'Generating...' : 'AI Generate Questions'}</span>
@@ -2802,7 +2905,7 @@ export default function App() {
                     {qType !== 'mcq' && (
                       <div className="form-group">
                         <label className="form-label">Starter Code Template</label>
-                        <textarea value={qStarter} onChange={e => setQStarter(e.target.value)} placeholder="// Write function header..." className="form-textarea" style={{ fontFamily: 'JetBrains Mono', fontSize: 12, minHeight: 90 }} />
+                        <textarea value={qStarter} onChange={e => setQStarter(e.target.value)} placeholder="// Write function header..." className="form-textarea" style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12, minHeight: 90 }} />
                       </div>
                     )}
                     <div className="form-group">
@@ -2836,8 +2939,8 @@ export default function App() {
                           </td>
                         </tr>
                       ) : (
-                        processedQuestions.map(q => (
-                          <tr key={q._id}>
+                        processedQuestions.map((q, qIdx) => (
+                          <tr key={q._id || q.id || `${q.title}-${qIdx}`}>
                             <td>
                               <p style={{ fontSize: 13, fontWeight: 700, color: 'var(--text-primary)', margin: 0 }}>{q.title}</p>
                               <p style={{ fontSize: 11, color: 'var(--text-muted)', margin: '2px 0 0', maxWidth: 360 }} className="truncate">{q.description}</p>
